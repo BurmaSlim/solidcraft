@@ -243,12 +243,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<crate::schema::component_write_values::WriteLinkValuesResult>)
         .params(
             "component?: id or name of a linked component (only its file; every placement of that file still counts); files?: [paths]; \
-             dry_run?: bool — works out each file this design links directly and passes values to: ready (its values change, as old → new), \
+             choices?: [{file, in?, component}], for a file whose placements ask for different values, the side of that placement (one per \
+             file); dry_run?: bool — works out each file this design links directly and passes values to: ready (its values change, as old → new), \
              unchanged, or left_out with the first reason in a fixed order; returns preview, a token; preview: that token, with the same \
              component and files — saves each ready file as file.save does (its previous version kept as <file>.bak) and records the read \
              in this design's links, one undo step; Undo does not take a file back; a token that no longer matches writes nothing and \
              returns the new preview (committed: false) → preview, committed, files [{path, placements, state, changes, reason, detail, \
-             backup}]",
+             backup, sides, chosen, still_differ}]",
         ),
     CommandSpec::new("component.link_parameters", "Link Parameters", crate::checked!("component.link_parameters", parameters::link_parameters))
         .icon("chain")

@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "ui.write_values.leave": "اترك {file} كما هو",
+    "ui.write_values.own_values": "لإعطاء {placements} قيمًا خاصة، احفظ {file} باسم جديد وأعد ربطه.",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "لا يزال {placement} يطلب {values}"
+  },
+  "de": {
+    "ui.write_values.leave": "{file} unverändert lassen",
+    "ui.write_values.own_values": "Damit {placements} eigene Werte erhalten, speichern Sie {file} unter einem neuen Namen und verknüpfen Sie neu.",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "{placement} verlangt weiterhin {values}"
+  },
+  "en": {
+    "ui.write_values.leave": "Leave {file} as it is",
+    "ui.write_values.own_values": "To give {placements} their own values, save {file} under a new name and relink it.",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "{placement} still asks for {values}"
+  },
+  "he": {
+    "ui.write_values.leave": "השאר את {file} כפי שהוא",
+    "ui.write_values.own_values": "כדי לתת ל-{placements} ערכים משלהם, שמור את {file} בשם חדש וקשר אותו מחדש.",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "{placement} עדיין מבקש {values}"
+  },
+  "ja": {
+    "ui.write_values.leave": "{file} をそのままにする",
+    "ui.write_values.own_values": "{placements} に独自の値を持たせるには、{file} を別の名前で保存してリンクし直してください。",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "{placement} は引き続き {values} を求めています"
+  },
+  "ko": {
+    "ui.write_values.leave": "{file}을(를) 그대로 두기",
+    "ui.write_values.own_values": "{placements}에 고유한 값을 주려면 {file}을(를) 새 이름으로 저장하고 다시 링크하세요.",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "{placement}은(는) 여전히 {values}을(를) 요청합니다"
+  },
+  "vi": {
+    "ui.write_values.leave": "Giữ nguyên {file}",
+    "ui.write_values.own_values": "Để {placements} có giá trị riêng, hãy lưu {file} với tên mới rồi liên kết lại.",
+    "ui.write_values.side": "{values}: {placements}",
+    "ui.write_values.still_asks": "{placement} vẫn yêu cầu {values}"
+  },
+  "zh": {
+    "ui.write_values.leave": "保持 {file} 不变",
+    "ui.write_values.own_values": "要让 {placements} 使用自己的值，请将 {file} 另存为新名称并重新链接。",
+    "ui.write_values.side": "{values}：{placements}",
+    "ui.write_values.still_asks": "{placement} 仍要求 {values}"
+  }
+}

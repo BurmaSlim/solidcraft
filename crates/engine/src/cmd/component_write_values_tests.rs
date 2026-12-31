@@ -3379,3 +3379,378 @@ fn a_font_below_is_read_under_the_callers_folders() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(fonts);
 }
+
+/// One placement of `x.sc` in the generated conflicts: who holds it (this design, or an owner file of its own), its reason of its own
+/// (none, or one of three), and what it asks of `h`, which the file holds as 5 mm.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    in_owner: bool,
+    stop: Option<WriteReason>,
+    ask: &'static str,
+}
+
+/// The facts of `x.sc` with `placed` and the choice of the placement `choice`, and of each owner file, which this design links with no
+/// value and which holds that one placement.
+fn conflict_facts(placed: &[Placed], choice: Option<usize>, written: Option<&str>) -> Vec<FileFacts> {
+    let owner = |k: usize| format!("o{k}.sc");
+    let placement = |(k, p): (usize, &Placed)| {
+        let mut f = PlacementFacts {
+            component: 100 + k as u64,
+            name: format!("P{k}"),
+            owner: p.in_owner.then(|| owner(k)),
+            as_read: Some(true),
+            records: true,
+            asked: [("h".to_string(), p.ask.to_string())].into(),
+            ..PlacementFacts::default()
+        };
+        match p.stop {
+            Some(WriteReason::KeptBodies) => f.kept = Some("its file is gone".into()),
+            Some(WriteReason::NotAsRead) => f.as_read = Some(false),
+            Some(_) => f.configuration = true,
+            None => {}
+        }
+        f
+    };
+    let x = FileFacts {
+        path: "x.sc".into(),
+        placements: placed.iter().enumerate().map(placement).collect(),
+        chosen: true,
+        own: [("h".to_string(), "5 mm".to_string())].into(),
+        writable: ["h".to_string()].into(),
+        prepared: written.map(|h| Prepared { fails: None, evaluated: [("h".to_string(), h.to_string())].into() }),
+        choice: choice.map(|k| (placed[k].in_owner.then(|| owner(k)), 100 + k as u64)),
+        ..FileFacts::default()
+    };
+    let owners = placed.iter().enumerate().filter(|(_, p)| p.in_owner).map(|(k, _)| FileFacts {
+        path: owner(k),
+        placements: vec![PlacementFacts {
+            component: k as u64,
+            name: format!("O{k}"),
+            as_read: Some(true),
+            records: true,
+            ..PlacementFacts::default()
+        }],
+        chosen: true,
+        ..FileFacts::default()
+    });
+    owners.chain([x]).collect()
+}
+
+/// Every arrangement of two and three placements of one file, each held by this design or by an owner file, each with no reason of its own
+/// or one of three, each asking one of two values; with no choice and with the choice of each placement. What is expected is worked out
+/// here from the rules: only a placement with no reason of its own is on a side; a file one of whose placements has a reason is left
+/// out for it and offers no choice; with two values asked and no choice the file is left out as a conflict, with the sides by value in
+/// the order of their first placement; a choice of a placement on a side writes its value, and the others are still asked for theirs; a
+/// choice is refused when the values agree or it names a placement on no side. An owner is written exactly when the file is (it records
+/// it), whichever side its placement is on.
+#[test]
+fn a_choice_between_placements_decides_as_the_rules_say() {
+    let stops = [None, Some(WriteReason::KeptBodies), Some(WriteReason::NotAsRead), Some(WriteReason::Configuration)];
+    let one: Vec<Placed> = [false, true]
+        .into_iter()
+        .flat_map(|in_owner| stops.into_iter().flat_map(move |stop| ["8 mm", "9 mm"].map(|ask| Placed { in_owner, stop, ask })))
+        .collect();
+    let mut arrangements: Vec<Vec<Placed>> = one.iter().flat_map(|a| one.iter().map(move |b| vec![*a, *b])).collect();
+    arrangements
+        .extend(arrangements.clone().into_iter().flat_map(|two| one.iter().map(move |c| [two.clone(), vec![*c]].concat())).collect::<Vec<_>>());
+    let (mut cases, mut seen) = (0, BTreeSet::new());
+    for placed in &arrangements {
+        let counted: Vec<usize> = (0..placed.len()).filter(|&k| placed[k].stop.is_none()).collect();
+        let mut values: Vec<&str> = Vec::new();
+        for &k in &counted {
+            if !values.contains(&placed[k].ask) {
+                values.push(placed[k].ask);
+            }
+        }
+        let stopped = placed.iter().filter_map(|p| p.stop).min();
+        let conflict = values.len() > 1;
+        for choice in [None].into_iter().chain((0..placed.len()).map(Some)) {
+            cases += 1;
+            let refused = choice.is_some_and(|k| !conflict || placed[k].stop.is_some());
+            // What is written, when the file is: the chosen value, or the one all agree on.
+            let value = match (stopped, conflict, choice) {
+                (Some(_), ..) | (None, true, None) => None,
+                (None, true, Some(k)) => Some(placed[k].ask),
+                (None, false, _) => values.first().copied(),
+            };
+            let facts = conflict_facts(placed, choice, value.filter(|_| !refused));
+            let x = facts.last().unwrap();
+            assert_eq!(super::choice_refused(x).is_some(), refused, "{placed:?} {choice:?}");
+            if refused {
+                continue;
+            }
+            let rows = decide(&facts);
+            let row = rows.iter().find(|r| r.path == "x.sc").unwrap();
+            let (state, reason) = match (stopped, value) {
+                (Some(r), _) => (WriteState::LeftOut, Some(r)),
+                (None, None) => (WriteState::LeftOut, Some(WriteReason::Conflict)),
+                (None, Some(_)) => (WriteState::Ready, None),
+            };
+            seen.insert(format!("{state:?} {reason:?} {}", choice.is_some()));
+            assert_eq!((row.state, row.reason), (state, reason), "{placed:?} {choice:?}: {row:?}");
+            let changes: Vec<_> = row.changes.iter().map(|c| (c.name.as_str(), c.old.as_deref(), c.new.as_str())).collect();
+            assert_eq!(changes, value.map(|v| ("h", Some("5 mm"), v)).into_iter().collect::<Vec<_>>(), "{placed:?} {choice:?}");
+            // The sides: shown only when nothing before the conflict stops the file.
+            let sides: Vec<(String, Vec<usize>)> = match stopped.is_none() && conflict {
+                true => values.iter().map(|v| (v.to_string(), counted.iter().copied().filter(|&k| placed[k].ask == *v).collect())).collect(),
+                false => Vec::new(),
+            };
+            let got: Vec<(String, Vec<usize>)> = row.sides.iter().map(|s| (s.values["h"].clone(), s.placements.clone())).collect();
+            assert_eq!(got, sides, "{placed:?} {choice:?}");
+            let chosen = choice.filter(|_| !sides.is_empty()).map(|k| values.iter().position(|v| *v == placed[k].ask).unwrap());
+            assert_eq!(row.chosen, chosen, "{placed:?} {choice:?}");
+            let still: Vec<(u64, Option<String>, String)> = match (chosen, value) {
+                (Some(_), Some(v)) => {
+                    let other = placed.iter().enumerate().filter(|(_, p)| p.ask != v);
+                    other.map(|(k, p)| (100 + k as u64, p.in_owner.then(|| format!("o{k}.sc")), p.ask.to_string())).collect()
+                }
+                _ => Vec::new(),
+            };
+            let got: Vec<_> = row.still_differ.iter().map(|p| (p.component, p.held_in.clone(), p.values["h"].clone())).collect();
+            assert_eq!(got, still, "{placed:?} {choice:?}");
+            for (k, _) in placed.iter().enumerate().filter(|(_, p)| p.in_owner) {
+                let owner = rows.iter().find(|r| r.path == format!("o{k}.sc")).unwrap();
+                let records: Vec<&str> = owner.records.iter().map(String::as_str).collect();
+                let want = if state == WriteState::Ready { (WriteState::Ready, vec!["x.sc"]) } else { (WriteState::Unchanged, vec![]) };
+                assert_eq!((owner.state, records), want, "{placed:?} {choice:?}: owner {k}");
+            }
+        }
+    }
+    assert!(cases > 4000, "{cases}");
+    assert!(seen.len() >= 6, "every outcome is met: {seen:?}");
+}
+
+/// What a side is, beyond one parameter. Values within the comparison's reach of the first one asked are one side, so three such asks
+/// are no conflict. A placement that asks only part of the chosen side's values is not left differing. A parameter the chosen side asks
+/// nothing of keeps the file's own value, and the placements that ask it otherwise are still asked for theirs. A placement that asks
+/// none of the values in question is on no side, and what it asks of the others is written.
+#[test]
+fn a_side_is_what_its_placements_ask_of_the_values_in_question() {
+    let file = |asked: &[&[(&str, &str)]], choice: Option<u64>, own: &[(&str, &str)]| {
+        let placement = |(k, asks): (usize, &&[(&str, &str)])| PlacementFacts {
+            component: k as u64,
+            name: format!("P{k}"),
+            as_read: Some(true),
+            records: true,
+            asked: asks.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect(),
+            ..PlacementFacts::default()
+        };
+        let own: BTreeMap<String, String> = own.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        FileFacts {
+            path: "x.sc".into(),
+            placements: asked.iter().enumerate().map(placement).collect(),
+            chosen: true,
+            writable: own.keys().cloned().collect(),
+            own,
+            choice: choice.map(|c| (None, c)),
+            ..FileFacts::default()
+        }
+    };
+    let changes = |f: &FileFacts| super::changes(f).into_iter().map(|c| (c.name, c.new)).collect::<Vec<_>>();
+    let pairs = |v: &[(&str, &str)]| v.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+    // Three asks, each within 1e-9 of the first, though the last two are not of each other.
+    let near = file(&[&[("h", "100 mm")], &[("h", "99.999999925 mm")], &[("h", "100.000000075 mm")]], None, &[("h", "5 mm")]);
+    assert!(super::sides(&near).conflict.is_empty() && super::choice_refused(&FileFacts { choice: Some((None, 0)), ..near.clone() }).is_some());
+    assert_eq!(changes(&near), pairs(&[("h", "100 mm")]));
+    // Part of the chosen side's values: not left differing.
+    let part = file(&[&[("x", "1 mm"), ("y", "1 mm")], &[("x", "2 mm"), ("y", "2 mm")], &[("x", "1 mm")]], Some(0), &[("x", "0 mm"), ("y", "0 mm")]);
+    let s = super::sides(&part);
+    assert_eq!((s.conflict.as_slice(), s.sides.len(), s.chosen), (["x".to_string(), "y".to_string()].as_slice(), 3, Some(0)));
+    assert_eq!(super::aside(&part, &s), [false, true, false]);
+    assert_eq!(changes(&part), pairs(&[("x", "1 mm"), ("y", "1 mm")]));
+    // `y`, which the chosen side asks nothing of, stays as the file holds it; both others are still asked for theirs.
+    let omitted = file(&[&[("x", "1 mm")], &[("x", "2 mm"), ("y", "2 mm")], &[("y", "3 mm")]], Some(0), &[("x", "0 mm"), ("y", "0 mm")]);
+    assert_eq!(super::aside(&omitted, &super::sides(&omitted)), [false, true, true]);
+    assert_eq!(changes(&omitted), pairs(&[("x", "1 mm")]));
+    // `z` is in question nowhere: its placement is on no side, and its value is written beside the chosen one.
+    let beside = file(&[&[("x", "1 mm")], &[("x", "2 mm")], &[("z", "7 mm")]], Some(0), &[("x", "0 mm"), ("z", "0 mm")]);
+    let s = super::sides(&beside);
+    assert_eq!(
+        (s.sides.iter().map(|side| side.1.clone()).collect::<Vec<_>>(), super::aside(&beside, &s)),
+        (vec![vec![0], vec![1]], vec![false, true, false])
+    );
+    assert_eq!(changes(&beside), pairs(&[("x", "1 mm"), ("z", "7 mm")]));
+    let row = &decide(&[FileFacts {
+        prepared: Some(Prepared { fails: None, evaluated: pairs(&[("x", "1 mm"), ("z", "7 mm")]).into_iter().collect() }),
+        ..beside
+    }])[0];
+    assert_eq!((row.state, row.chosen, row.still_differ.iter().map(|p| p.component).collect::<Vec<_>>()), (WriteState::Ready, Some(0), vec![1]));
+}
+
+/// The rows of `reply` for `file`: its state and reason, and its sides as `[value of h, [placement names]]`.
+fn sides_of(reply: &Value, file: &str) -> (Value, Value, Vec<(String, Vec<String>)>) {
+    let r = row(reply, file);
+    let name = |i: &Value| r["placements"][i.as_u64().unwrap() as usize]["name"].as_str().unwrap().to_owned();
+    let sides = r["sides"].as_array().map(|sides| {
+        sides
+            .iter()
+            .map(|s| (s["values"]["h"].as_str().unwrap().to_owned(), s["placements"].as_array().unwrap().iter().map(name).collect()))
+            .collect()
+    });
+    (r["state"].clone(), r["reason"].clone(), sides.unwrap_or_default())
+}
+
+/// The choice of `file`'s placement `name` in `reply`, as the window sends it.
+fn choice_of(reply: &Value, file: &str, name: &str) -> Value {
+    let r = row(reply, file);
+    let p = r["placements"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+    json!({"file": r["path"], "in": p.get("in"), "component": p["component"]})
+}
+
+/// The choice of `file`'s placement held in `held` (`None`: this design) in `reply`, as the window sends it.
+fn choice_in(reply: &Value, file: &str, held: Option<&Path>) -> Value {
+    let r = row(reply, file);
+    let held = held.map(|h| Value::String(h.display().to_string()));
+    let p = r["placements"].as_array().unwrap().iter().find(|p| p.get("in").cloned() == held).unwrap();
+    json!({"file": r["path"], "in": p.get("in"), "component": p["component"]})
+}
+
+/// Two designs ask `tray.sc` for different heights: this one (`Tray`, 7 mm) and `frame.sc` (its `Tray`, its own 9 mm). With no choice the
+/// tray is left out with both sides, nothing is written and no backup is made. A choice writes that side's value; the placement on the
+/// other side takes in the tray as saved, built at its own value, and keeps its "values differ" mark, through Update Links too. Each
+/// side in turn.
+#[test]
+fn two_owners_ask_different_values_and_a_choice_writes_one_side() {
+    for pick_frame in [false, true] {
+        let dir = folder(&format!("choice-{pick_frame}"));
+        let (tray, frame) = (dir.join("tray.sc"), dir.join("frame.sc"));
+        save_part(&tray, "h", "5 mm", &[]);
+        owning(&frame, "9 mm", &[(&tray, "Tray", Some("h"))], true);
+        let mut s = master(&dir, &[(&tray, "Tray")], "7 mm");
+        run(&mut s, "component.insert_design", json!({"path": frame, "name": "Frame"}));
+        run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+        let before = disk(&[tray.clone(), frame.clone()]);
+        let shown = preview(&mut s, json!({}));
+        let sides = vec![("7 mm".to_string(), vec!["Tray".to_string()]), ("9 mm".to_string(), vec!["Tray".to_string()])];
+        assert_eq!(sides_of(&shown, "tray.sc"), (json!("left_out"), json!("conflict"), sides), "{shown}");
+        let done = write_shown(&mut s, json!({}), &shown);
+        assert_eq!((&done["committed"], disk(&[tray.clone(), frame.clone()])), (&json!(true), before), "{done}");
+        assert!(!backup(&tray).exists() && !backup(&frame).exists(), "no file was replaced");
+        let asked = json!({"choices": [choice_in(&shown, "tray.sc", pick_frame.then_some(frame.as_path()))]});
+        let shown = preview(&mut s, asked.clone());
+        let (r, written) = (row(&shown, "tray.sc"), if pick_frame { "9 mm" } else { "7 mm" });
+        assert_eq!(
+            (&r["state"], &r["chosen"], &r["changes"][0]["new"]),
+            (&json!("ready"), &json!(usize::from(pick_frame)), &json!(written)),
+            "{shown}"
+        );
+        assert_eq!(r["still_differ"].as_array().unwrap().len(), 1, "{shown}");
+        assert_eq!(row(&shown, "frame.sc")["state"], "ready", "the frame records the tray: {shown}");
+        let done = write_shown(&mut s, asked, &shown);
+        assert_eq!((states(&done), &done["committed"]), (vec!["saved", "saved"], &json!(true)), "{done}");
+        assert_eq!(opened(&tray).doc.own_parameter_values().get("h").map(String::as_str), Some(written));
+        // Each placement holds the tray as saved, built at what it passes: no file reads as changed, and only the other side differs.
+        let mut f = opened(&frame);
+        let mark = |s: &mut Session| {
+            let listed = run(s, "component.links", json!({}));
+            let entry = listed["links"].as_array().unwrap().iter().find(|l| l["name"] == "Tray").unwrap().clone();
+            (entry["changed"].clone(), entry.get("differs").and_then(Value::as_array).map_or(0, Vec::len))
+        };
+        let marks = ((json!(false), usize::from(pick_frame)), (json!(false), usize::from(!pick_frame)));
+        assert_eq!((mark(&mut s), mark(&mut f)), marks.clone(), "the other side keeps its mark");
+        assert!(heights(&s).iter().any(|t| (t - 7.0).abs() < 1e-6) && all_at(&heights(&f), 9.0), "{:?} {:?}", heights(&s), heights(&f));
+        run(&mut s, "component.update_links", json!({}));
+        run(&mut f, "component.update_links", json!({}));
+        assert_eq!((mark(&mut s), mark(&mut f)), marks, "after Update Links");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A conflict two levels down shows only once the one above is chosen: `mid.sc` is asked 7 and 9 mm and passes its own `h` to
+/// `leaf.sc`, which this design asks 7 mm of too. Until `mid.sc` is chosen the leaf is left out for it; with 9 mm chosen the leaf is asked
+/// 7 and 9 mm; with both chosen, the three are written.
+#[test]
+fn a_conflict_below_shows_once_the_one_above_is_chosen() {
+    let dir = folder("choice-below");
+    let (mid, leaf) = (dir.join("mid.sc"), dir.join("leaf.sc"));
+    save_part(&leaf, "h", "5 mm", &[]);
+    passing(&mid, "5 mm", &leaf, "h");
+    let mut s = master(&dir, &[(&mid, "Low"), (&leaf, "Leaf")], "7 mm");
+    run(&mut s, "component.insert_design", json!({"path": mid, "name": "High", "parameter_expressions": {"h": "value + 2 mm"}}));
+    run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+    let shown = preview(&mut s, json!({}));
+    assert_eq!(sides_of(&shown, "mid.sc").2.len(), 2, "{shown}");
+    assert_eq!((sides_of(&shown, "leaf.sc").1, sides_of(&shown, "leaf.sc").2), (json!("owner_not_written"), Vec::new()), "{shown}");
+    let high = choice_of(&shown, "mid.sc", "High");
+    let shown = preview(&mut s, json!({"choices": [high]}));
+    let leaf_sides = vec![("7 mm".to_string(), vec!["Leaf".to_string()]), ("9 mm".to_string(), vec!["Inner".to_string()])];
+    assert_eq!(sides_of(&shown, "leaf.sc"), (json!("left_out"), json!("conflict"), leaf_sides), "{shown}");
+    let asked = json!({"choices": [high, choice_of(&shown, "leaf.sc", "Leaf")]});
+    let done = write(&mut s, asked);
+    assert_eq!(states(&done), ["saved", "saved"], "{done}");
+    assert_eq!(opened(&leaf).doc.own_parameter_values().get("h").map(String::as_str), Some("7 mm"));
+    assert_eq!(opened(&mid).doc.own_parameter_values().get("h").map(String::as_str), Some("9 mm"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A write writes what its preview showed, choices included: one sent with other choices than its preview's writes nothing and answers
+/// with the preview of its own; one whose chosen placement is gone since the preview is refused and writes nothing. A choice for a file
+/// whose placements agree, for a file not read, or of a placement on no side is refused, as are two choices for one file.
+#[test]
+fn a_write_writes_the_choices_previewed_and_nothing_else() {
+    let dir = folder("choice-write");
+    let (tray, door) = (dir.join("tray.sc"), dir.join("door.sc"));
+    save_part(&tray, "h", "5 mm", &[]);
+    save_part(&door, "h", "5 mm", &[]);
+    let mut s = master(&dir, &[(&tray, "Low"), (&door, "Door")], "7 mm");
+    run(&mut s, "component.insert_design", json!({"path": tray, "name": "High", "parameter_expressions": {"h": "9 mm"}}));
+    run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+    let shown = preview(&mut s, json!({}));
+    let [low, high] = ["Low", "High"].map(|name| choice_of(&shown, "tray.sc", name));
+    let before = disk(&[tray.clone(), door.clone()]);
+    let low_shown = preview(&mut s, json!({"choices": [low]}));
+    let other = write_shown(&mut s, json!({"choices": [high]}), &low_shown);
+    assert_eq!((&other["committed"], disk(&[tray.clone(), door.clone()])), (&json!(false), before.clone()), "{other}");
+    assert_eq!(row(&other, "tray.sc")["chosen"], 1, "the reply is the preview of the choices sent: {other}");
+    let refused = |s: &mut Session, p: Value| s.execute("component.write_link_values", &p).map_err(|e| e.to_string());
+    for (choices, says) in [
+        (json!([choice_of(&shown, "door.sc", "Door")]), "don't ask it for different values"),
+        (json!([{"file": dir.join("none.sc"), "component": 1}]), "is no design file read here"),
+        (json!([low, high]), "names a file twice"),
+        (json!([{"file": tray, "component": 999}]), "links no `tray.sc`"),
+        (json!([{"file": tray}]), "must be a list"),
+    ] {
+        let said = refused(&mut s, json!({"dry_run": true, "choices": choices})).unwrap_err();
+        assert!(said.contains(says), "{choices}: {said}");
+    }
+    // The chosen placement is gone by the write.
+    run(&mut s, "component.break_link", json!({"component": "Low"}));
+    let said = refused(&mut s, json!({"preview": low_shown["preview"], "choices": [low]})).unwrap_err();
+    assert!(said.contains("links no `tray.sc`"), "{said}");
+    assert_eq!(disk(&[tray, door]), before, "nothing was written");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every placement still builds the file written by choice. The part declares `w <= h`; `Low` asks `h = 6 mm, w = 5 mm` and is chosen,
+/// `High` asks `h` alone. At 4 mm, `High` builds the file as written past the limit: it is named and the file is left out, its bytes as
+/// they were. At 5.5 mm, the file is written.
+#[test]
+fn a_file_written_by_choice_is_built_by_every_placement_on_every_side() {
+    for (high, written) in [("4 mm", false), ("5.5 mm", true)] {
+        let dir = folder(&format!("choice-limit-{written}"));
+        let part = dir.join("part.sc");
+        let mut p = save_part(&part, "h", "10 mm", &[("w", "3 mm", "mm")]);
+        run(&mut p, "config.configure", json!({"params": ["w"]}));
+        let limit = json!({"type": "parameter_range", "parameter": "w", "minimum": "0 mm", "maximum": "h"});
+        run(&mut p, "config.rule", json!({"rule": {"id": "rule", "name": "w rule", "condition": {"type": "always"}, "effect": limit}}));
+        run(&mut p, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        for (name, passed) in [("Low", json!({"h": "6 mm", "w": "5 mm"})), ("High", json!({"h": high}))] {
+            run(&mut s, "component.insert_design", json!({"path": part, "name": name, "parameter_expressions": passed}));
+        }
+        run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+        let shown = preview(&mut s, json!({}));
+        assert_eq!(row(&shown, "part.sc")["reason"], "conflict", "{shown}");
+        let before = disk(std::slice::from_ref(&part));
+        let done = write(&mut s, json!({"choices": [choice_of(&shown, "part.sc", "Low")]}));
+        let r = row(&done, "part.sc");
+        match written {
+            true => assert_eq!(r["state"], "saved", "{done}"),
+            false => {
+                assert_eq!((&r["reason"], disk(std::slice::from_ref(&part))), (&json!("does_not_rebuild"), before), "{done}");
+                assert!(r["detail"].as_str().is_some_and(|d| d.starts_with("High ") && d.contains("w rule")), "{done}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

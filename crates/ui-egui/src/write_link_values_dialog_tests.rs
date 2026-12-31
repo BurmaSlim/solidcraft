@@ -913,3 +913,72 @@ fn a_preview_runs_on_the_kernels_stack() {
     opened(&mut h);
     assert_eq!(states(&h), ["ready"]);
 }
+
+/// Two placements ask each of `door.sc` and `other.sc` for different values: each row offers "leave it as it is", where it starts, and
+/// each side with its placements. Picking a side previews again at once, and the side shows as chosen. An untick then outlives the
+/// next pick: picking a side of `other.sc` leaves `door.sc` out. Write saves `other.sc` alone, and the result says which placement
+/// still asks for something else and how to give it its own part.
+#[test]
+fn a_side_is_picked_kept_through_the_new_preview_and_written() {
+    let (mut h, [door, other]) = window(["door.sc", "other.sc"]);
+    for (path, name) in [(&door, "Door 7"), (&other, "Other 7")] {
+        h.app.session.execute("component.insert_design", &json!({"path": path, "name": name, "parameter_expressions": {"h": "7 mm"}})).unwrap();
+    }
+    h.app.run("file.save", json!({"path": h.dir.join("master.sc")})).unwrap();
+    h.frames(2);
+    let before = read(&[door.clone(), other.clone()]);
+    opened(&mut h);
+    assert_eq!(states(&h), ["left_out", "left_out"]);
+    let side = |value: &str, who: &str| format("ui.write_values.side", &[("values", &std::format!("`h` {value}")), ("placements", who)]);
+    for text in [format("ui.write_values.leave", &[("file", "`door.sc`")]), side("9 mm", "`Part 0`"), side("7 mm", "`Door 7`")] {
+        assert_eq!(h.widgets(&text).len(), 1, "{text} is offered: {:?}", form(&h).reply);
+    }
+    h.step(&json!({"widget": side("7 mm", "`Door 7`")})).unwrap();
+    settle(&mut h);
+    let door_row = form(&h).files()[0].clone();
+    assert_eq!((&door_row["state"], &door_row["chosen"], chosen_side(form(&h), &door_row)), (&json!("ready"), &json!(1), Some(1)), "{door_row}");
+    h.step(&json!({"widget": std::format!("door.sc: {}", tr!("ui.write_values.ready"))})).unwrap();
+    h.step(&json!({"widget": side("7 mm", "`Other 7`")})).unwrap();
+    settle(&mut h);
+    let rows = form(&h).files().to_vec();
+    assert_eq!((&rows[0]["reason"], &rows[1]["state"]), (&json!("not_chosen"), &json!("ready")), "the untick outlives the pick: {rows:?}");
+    assert_eq!(form(&h).ticked, BTreeSet::from([other.display().to_string()]));
+    press(&mut h, WRITE);
+    h.frames(3);
+    assert_eq!(states(&h), ["left_out", "saved"]);
+    let now = read(&[door.clone(), other.clone()]);
+    assert!(now[0] == before[0] && now[1].0 != before[1].0, "other.sc alone is written");
+    let still = format("ui.write_values.still_asks", &[("placement", "`Part 1`"), ("values", "`h` 9 mm")]);
+    let own = format("ui.write_values.own_values", &[("placements", "`Part 1`"), ("file", "`other.sc`")]);
+    for text in [&still, &own] {
+        assert_eq!(h.widgets(text).len(), 1, "{text} is shown");
+    }
+}
+
+/// A file ticked stays ticked while the file that records it is unticked: `mid.sc`, which passes `h` to `leaf.sc`, unticked, leaves the
+/// leaf out for it; ticked again, both are previewed and written.
+#[test]
+fn an_untick_and_a_tick_again_give_back_the_files_below() {
+    let mut h = Harness::new();
+    let [leaf, mid] = ["leaf.sc", "mid.sc"].map(|f| h.dir.join(f));
+    save_part(&leaf);
+    linking(&mid, "7 mm", &leaf);
+    h.app.run("parameters.add", json!({"name": "value", "expression": "9 mm"})).unwrap();
+    h.app.session.execute("component.insert_design", &json!({"path": mid, "name": "Mid", "parameter_expressions": {"h": "value"}})).unwrap();
+    h.app.run("file.save", json!({"path": h.dir.join("master.sc")})).unwrap();
+    h.frames(2);
+    opened(&mut h);
+    let label = |state: &str| std::format!("mid.sc: {}", solidcraft_ui_text::tr_by_id(&std::format!("ui.write_values.{state}")));
+    assert_eq!(states(&h), ["ready", "ready"]);
+    h.step(&json!({"widget": label("ready")})).unwrap();
+    press(&mut h, PREVIEW);
+    settle(&mut h);
+    assert_eq!(form(&h).files().iter().map(|r| r["reason"].clone()).collect::<Vec<_>>(), [json!("not_chosen"), json!("owner_not_written")]);
+    h.step(&json!({"widget": label("left_out")})).unwrap();
+    press(&mut h, PREVIEW);
+    settle(&mut h);
+    assert_eq!(states(&h), ["ready", "ready"], "the leaf comes back with its owner");
+    press(&mut h, WRITE);
+    h.frames(3);
+    assert_eq!(states(&h), ["saved", "saved"]);
+}

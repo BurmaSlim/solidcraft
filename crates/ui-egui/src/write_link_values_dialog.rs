@@ -5,7 +5,7 @@
 //! preview's plan offered to it, so the files aren't prepared again there; when what the plan was worked out from is not as it was, the
 //! dialog starts a new preview instead.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -48,6 +48,11 @@ pub struct Form {
     /// What `reply` would write, until a write uses it up.
     plan: Option<LinkValuesPlan>,
     ticked: BTreeSet<String>,
+    /// The files the user unticked: theirs, as the choices are, kept until ticked again or the dialog closes, whatever a preview answers.
+    unticked: BTreeSet<String>,
+    /// The side chosen for each file, as the command takes it (`{file, in, component}`), by the file's path: the user's, as `ticked` is,
+    /// kept until the user changes it or the dialog closes, whatever a preview answers.
+    choices: BTreeMap<String, Value>,
     error: Option<String>,
     job: Option<Job>,
 }
@@ -78,16 +83,36 @@ impl Form {
         self.reply["committed"] == true
     }
 
-    /// Whether the button writes: what is ticked is what the preview shown would write. Otherwise it previews again.
+    /// Whether the button writes: what is ticked is what the preview shown would write, and it was made with the choices made. Otherwise
+    /// it previews again.
     fn writes(&self) -> bool {
-        self.plan.is_some() && !self.ticked.is_empty() && self.ticked == self.ready()
+        let sent = self.request.get("choices").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        self.plan.is_some() && !self.ticked.is_empty() && self.ticked == self.ready() && sent.iter().eq(self.choices.values())
+    }
+
+    /// The request of the next preview, from what the user did alone: every file shown or a side is chosen for, but those unticked, and
+    /// the choices made.
+    fn asked(&self) -> Value {
+        let mut request = self.request.clone();
+        if let Some(request) = request.as_object_mut() {
+            request.remove("files");
+            request.remove("choices");
+        }
+        if !self.unticked.is_empty() {
+            let shown = self.files().iter().filter_map(|r| r["path"].as_str().map(str::to_owned)).chain(self.choices.keys().cloned());
+            request["files"] = json!(shown.filter(|f| !self.unticked.contains(f)).collect::<BTreeSet<_>>());
+        }
+        if !self.choices.is_empty() {
+            request["choices"] = Value::Array(self.choices.values().cloned().collect());
+        }
+        request
     }
 
     /// Show `reply`, with what it would write ticked; `reason`: why it wrote nothing.
     fn take(&mut self, reply: Value, plan: Option<LinkValuesPlan>) {
         self.error = reply["reason"].as_str().map(str::to_owned).or(self.error.take());
         (self.reply, self.plan) = (reply, plan);
-        self.ticked = self.ready();
+        self.ticked = &self.ready() - &self.unticked;
     }
 }
 
@@ -134,6 +159,8 @@ pub fn open(app: &mut SolveApp, component: Option<u64>) {
         reply: Value::Null,
         plan: None,
         ticked: BTreeSet::new(),
+        unticked: BTreeSet::new(),
+        choices: BTreeMap::new(),
         error: None,
         job: None,
     };
@@ -266,13 +293,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Enter presses a button that has the focus, as on every button. With nothing focused it writes nothing, and is left for whoever is
     // drawn later.
     let enter = ctx.memory(|m| m.focused().is_none()) && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+    let mut picked = None;
     let (closed, action) = window.show(ctx, !running && !enter, |ui| {
         ui_kit::text(ui, tr!("ui.write_values.warning"), ui_kit::Text::Note("write_values_warning"));
         if let Some(job) = &form.job {
             let file = job.progress.item().map(|(file, _, _)| std::format!(" {file}")).unwrap_or_default();
             ui_kit::text(ui, &std::format!("{}{file}", tr!("ui.write_values.working")), ui_kit::Text::Hint("write_values_working"));
         }
-        ui.add_enabled_ui(!running, |ui| rows(ui, &mut form));
+        ui.add_enabled_ui(!running, |ui| picked = rows(ui, &mut form));
         if let Some(error) = &form.error {
             ui_kit::text(ui, error, ui_kit::Text::Error("write_values_error"));
         }
@@ -287,8 +315,25 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if action == ui_kit::Action::Ok {
         act(app, &mut form);
+    } else if let Some((file, choice)) = picked {
+        choose(app, &mut form, file, choice);
     }
     app.write_values = Some(form);
+}
+
+/// A side picked for `file` (`None`: leave it as it is), previewed at once.
+fn choose(app: &mut SolveApp, form: &mut Form, file: String, choice: Option<Value>) {
+    match choice {
+        Some(choice) => {
+            form.unticked.remove(&file);
+            form.choices.insert(file, choice)
+        }
+        None => form.choices.remove(&file),
+    };
+    if settled(app) {
+        let request = form.asked();
+        preview(app, form, request, None);
+    }
 }
 
 /// The button: write, or preview what is ticked.
@@ -300,10 +345,7 @@ fn act(app: &mut SolveApp, form: &mut Form) {
         write(app, form);
         return;
     }
-    let mut request = form.request.clone();
-    if form.ticked != form.ready() {
-        request["files"] = json!(form.ticked);
-    }
+    let request = form.asked();
     preview(app, form, request, None);
 }
 
@@ -345,9 +387,91 @@ fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |name| name.to_string_lossy().to_string())
 }
 
+/// A placement as a row names it: its component, and the file that holds it when that is not this design.
+fn placement(p: &Value) -> String {
+    let name = std::format!("`{}`", p["name"].as_str().unwrap_or_default());
+    match p["in"].as_str() {
+        Some(file) => format("ui.write_values.held_in", &[("component", &name), ("file", &std::format!("`{}`", file_name(file)))]),
+        None => name,
+    }
+}
+
+/// Values as a row gives them: "`width` 100 mm, `depth` 3 mm".
+fn values(values: &Value) -> String {
+    let each = values.as_object().into_iter().flatten().map(|(name, value)| std::format!("`{name}` {}", value.as_str().unwrap_or_default()));
+    each.collect::<Vec<_>>().join(", ")
+}
+
+/// The placements of `side`, from the row's `placements`.
+fn on_side<'a>(side: &'a Value, placements: &'a [Value]) -> impl Iterator<Item = &'a Value> + 'a {
+    side["placements"].as_array().into_iter().flatten().filter_map(|k| placements.get(usize::try_from(k.as_u64()?).ok()?))
+}
+
+/// The choice of the side the placement `p` of the file at `path` is on, as the command takes it: `in` only for one held in a file.
+fn choice(path: &str, p: &Value) -> Value {
+    let mut choice = json!({"file": path, "component": p["component"]});
+    if let Some(held) = p.get("in") {
+        choice["in"] = held.clone();
+    }
+    choice
+}
+
+/// The side of `row` the user chose, by its place in the row's `sides`.
+fn chosen_side(form: &Form, row: &Value) -> Option<usize> {
+    let c = form.choices.get(row["path"].as_str()?)?;
+    let placements = row["placements"].as_array().map_or(&[][..], Vec::as_slice);
+    let sides = row["sides"].as_array()?;
+    sides.iter().position(|side| on_side(side, placements).any(|p| p["component"] == c["component"] && p.get("in") == c.get("in")))
+}
+
+/// The sides of a row whose placements ask for different values: "leave it as it is", then each side with what it asks and its
+/// placements, the one chosen marked; then the placements a choice leaves asking for something else, and how to give them their own
+/// part; once the write is done, only those. The side picked and the choice it makes.
+fn sides(ui: &mut egui::Ui, form: &Form, i: usize, row: &Value) -> Option<(String, Option<Value>)> {
+    let path = row["path"].as_str().unwrap_or_default();
+    let placements = row["placements"].as_array().map_or(&[][..], Vec::as_slice);
+    let sides = row["sides"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut picked = None;
+    if !sides.is_empty() && !form.finished() {
+        let chosen = chosen_side(form, row);
+        let file = std::format!("`{}`", file_name(path));
+        if ui_kit::list_picker(
+            ui,
+            &std::format!("write_values:side:{i}:leave"),
+            &format("ui.write_values.leave", &[("file", &file)]),
+            !form.choices.contains_key(path),
+        )
+        .clicked()
+        {
+            picked = Some((path.to_owned(), None));
+        }
+        for (k, side) in sides.iter().enumerate() {
+            let who: Vec<String> = on_side(side, placements).map(placement).collect();
+            let label = format("ui.write_values.side", &[("values", &values(&side["values"])), ("placements", &who.join(", "))]);
+            if ui_kit::list_picker(ui, &std::format!("write_values:side:{i}:{k}"), &label, chosen == Some(k)).clicked() {
+                picked = on_side(side, placements).next().map(|p| (path.to_owned(), Some(choice(path, p))));
+            }
+        }
+    }
+    let still = row["still_differ"].as_array().map_or(&[][..], Vec::as_slice);
+    for p in still {
+        let asks = format("ui.write_values.still_asks", &[("placement", &placement(p)), ("values", &values(&p["values"]))]);
+        ui_kit::text(ui, &asks, ui_kit::Text::Hint("write_values_still_asks"));
+    }
+    if !still.is_empty() {
+        let who: Vec<String> = still.iter().map(placement).collect();
+        let own = format("ui.write_values.own_values", &[("placements", &who.join(", ")), ("file", &std::format!("`{}`", file_name(path)))]);
+        ui_kit::text(ui, &own, ui_kit::Text::Hint("write_values_own_values"));
+    }
+    picked
+}
+
 /// One block per file, in the command's order (every file that links another before it): the command's state and reason, each
-/// placement a file holds ("in `a.sc`"), each value old → new, the files whose record it takes in, a tick where a file can be chosen.
-fn rows(ui: &mut egui::Ui, form: &mut Form) {
+/// placement a file holds ("in `a.sc`"), each value old → new, the files whose record it takes in, a tick where a file can be chosen,
+/// the sides where its placements ask for different values. Then each choice made for a file the preview shows no sides of, which
+/// can be taken back. The side picked, and the choice it makes.
+fn rows(ui: &mut egui::Ui, form: &mut Form) -> Option<(String, Option<Value>)> {
+    let mut picked = None;
     let finished = form.finished();
     for (i, (row, name)) in form.files().to_vec().iter().zip(names(form.files())).enumerate() {
         let path = row["path"].as_str().unwrap_or_default().to_owned();
@@ -367,10 +491,12 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) {
                 let mut on = form.ticked.contains(&path);
                 let tick = ui_kit::checkbox(ui, &label, &mut on);
                 crate::scenario::publish_handle(&std::format!("write_values:file:{i}"), tick.rect.center());
-                if on {
+                if tick.changed() && on {
+                    form.unticked.remove(&path);
                     form.ticked.insert(path);
-                } else {
+                } else if tick.changed() {
                     form.ticked.remove(&path);
+                    form.unticked.insert(path);
                 }
             } else {
                 ui_kit::text(ui, &label, ui_kit::Text::NameCell(false));
@@ -397,8 +523,18 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) {
                 let backup = std::format!("{}: {backup}", tr!("ui.write_values.backup"));
                 ui_kit::text(ui, &backup, ui_kit::Text::Hint("write_values_backup"));
             }
+            picked = sides(ui, form, i, row).or(picked.take());
         });
     }
+    let shown: BTreeSet<&str> =
+        form.files().iter().filter(|r| r["sides"].as_array().is_some_and(|s| !s.is_empty())).filter_map(|r| r["path"].as_str()).collect();
+    for (k, file) in form.choices.keys().filter(|file| !shown.contains(file.as_str())).enumerate() {
+        let leave = format("ui.write_values.leave", &[("file", &std::format!("`{}`", file_name(file)))]);
+        if ui_kit::list_picker(ui, &std::format!("write_values:unshown:{k}"), &leave, false).clicked() {
+            picked = Some((file.clone(), None));
+        }
+    }
+    picked
 }
 
 #[cfg(test)]

@@ -28,10 +28,28 @@ pub struct WriteLinkValuesParams {
     /// Only work out what would be written: the rows, and the `preview` token that writes them.
     #[serde(default)]
     pub dry_run: Option<bool>,
-    /// The token a dry run with the same `component` and `files` returned. The write prepares again and writes nothing when the token is
+    /// Where a file's placements ask for different values, the side to write: at most one per file, each naming one placement of
+    /// it. Every parameter they disagree on takes the values of that placement's side; the others are written as without a choice. A
+    /// choice for a file whose placements agree, or that names no placement on a side, is refused and nothing is prepared on.
+    #[serde(default)]
+    pub choices: Option<Vec<WriteChoice>>,
+    /// The token a dry run with the same `component`, `files` and `choices` returned. The write prepares again and writes nothing when the token is
     /// not the one it gets now (its reply is then the new preview).
     #[serde(default)]
     pub preview: Option<String>,
+}
+
+/// A side chosen for a file: the side its placement `component`, held in `in` (left out: this design), is on.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WriteChoice {
+    /// The file, as a row gives it or as this design links it.
+    pub file: String,
+    /// The file of the design that holds the placement, as a row's placement gives it; left out: this design.
+    #[serde(rename = "in", default)]
+    pub held_in: Option<String>,
+    /// The linked component, by its id in that design.
+    pub component: u64,
 }
 
 /// What `component.write_link_values` returns.
@@ -75,6 +93,26 @@ pub struct WriteFileRow {
     /// The version a save replaced (`saved`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
+    /// Where its placements ask for different values and nothing before `conflict` stops it: each side, one of which `choices` may
+    /// name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<WriteSide>,
+    /// The side chosen (by its place in `sides`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<usize>,
+    /// With a choice: the placements that ask the parameters in question for something else, which the file will not hold, each with what
+    /// it asks of them. They keep their "values differ" mark.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_differ: Vec<WritePlacement>,
+}
+
+/// The placements of a file that ask the same of each parameter its placements disagree on.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct WriteSide {
+    /// What they ask of each of those parameters; one they ask nothing of is absent.
+    pub values: BTreeMap<String, String>,
+    /// Them, by their place in the row's `placements`.
+    pub placements: Vec<usize>,
 }
 
 /// A linked component that links a file, and what it passes.
@@ -139,7 +177,7 @@ pub enum WriteReason {
     /// A file that holds a record of it is not written (`detail` names it and its first cause): it would hold a record of bytes that are
     /// not on disk.
     OwnerNotWritten,
-    /// Two of its placements ask for different values.
+    /// Two of its placements ask for different values, and `choices` names no side (`sides`).
     Conflict,
     /// It is outside `component` or `files`.
     NotChosen,
