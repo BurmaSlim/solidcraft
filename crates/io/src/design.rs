@@ -199,14 +199,25 @@ pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)
 }
 
-/// The bytes a design file's parts expand to as it is read: a container's as its directory declares them (its reader refuses a part
-/// that expands past that), a plain file's its own. 0 for a container whose directory can't be read, which no reader opens.
+/// The bytes a design file's parts expand to as it is read: a container's as the directory its reader reads declares them (its reader
+/// refuses a part that expands past that), a plain file's its own. 0 for a container whose directory can't be read, which no reader
+/// opens; past any size for a part that can't be.
 pub fn design_expanded_size(bytes: &[u8]) -> u64 {
+    design_expanded_sizes(bytes).0
+}
+
+/// [`design_expanded_size`], and the part of it a design read without its saved model expands: all but `cache/`.
+pub fn design_expanded_sizes(bytes: &[u8]) -> (u64, u64) {
     if !is_design_container(bytes) {
-        return bytes.len() as u64;
+        return (bytes.len() as u64, bytes.len() as u64);
     }
-    let parts = |mut zip: zip::ZipArchive<_>| (0..zip.len()).filter_map(|i| zip.by_index_raw(i).ok().map(|p| p.size())).fold(0, u64::saturating_add);
-    zip::ZipArchive::new(Cursor::new(bytes)).map_or(0, parts)
+    let parts = |mut zip: zip::ZipArchive<_>| {
+        (0..zip.len())
+            .map(|i| zip.by_index_raw(i).map_or((u64::MAX, false), |p| (p.size(), p.name().is_ok_and(|n| n.starts_with("cache/")))))
+            .fold((0u64, 0u64), |(all, design), (size, cache)| (all.saturating_add(size), if cache { design } else { design.saturating_add(size) }))
+    };
+    let config = zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0) };
+    zip::ZipArchive::with_config(config, Cursor::new(bytes)).map_or((0, 0), parts)
 }
 
 fn fields(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Map<String, Value> {

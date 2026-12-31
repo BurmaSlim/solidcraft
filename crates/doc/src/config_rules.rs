@@ -193,6 +193,10 @@ fn operands(
     Ok((lhs.v, right))
 }
 fn close(a: f64, b: f64) -> bool {
+    values_close(a, b)
+}
+/// Whether two values are one within the tolerance a rule's comparison allows.
+pub fn values_close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 fn validate_drive_graph(graph: &BTreeMap<String, Vec<String>>, parameter: &str, expression: &str) -> Result<()> {

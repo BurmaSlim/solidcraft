@@ -862,6 +862,14 @@ pub(super) fn link_stat(file: &Path, design: Option<&str>) -> (Option<bool>, Opt
 /// reason to show. Every kind of link reads its file here.
 /// `any`: the file is one an importer plugin reads, whatever its name, under the STEP size limit.
 pub(super) fn read_linked_file(file: &Path, design: Option<&str>, any: bool) -> Result<Vec<u8>, LinkProblem> {
+    read_linked_within(file, design, any, usize::MAX)
+}
+
+/// What [`read_linked_within`] says of a file larger than it may read.
+pub(super) const PAST_WITHIN: &str = "larger than what is left to read";
+
+/// [`read_linked_file`], reading at most `within` bytes: a larger file, under the size limit, is refused as [`PAST_WITHIN`].
+pub(super) fn read_linked_within(file: &Path, design: Option<&str>, any: bool, within: usize) -> Result<Vec<u8>, LinkProblem> {
     let shown = file.display().to_string();
     if let Some(why) = refusal(&shown, design) {
         return Err(why);
@@ -876,7 +884,13 @@ pub(super) fn read_linked_file(file: &Path, design: Option<&str>, any: bool) -> 
     } else {
         (solidcraft_io::limits::Kind::Design, solidcraft_io::limits::max_design_bytes())
     };
-    solidcraft_io::vfs::read_design_path(&shown, design, limit).map_err(|e| io_problem(&shown, &solidcraft_io::limits::explain(kind, e)))
+    solidcraft_io::vfs::read_design_path(&shown, design, limit.min(within)).map_err(|e| {
+        if within < limit && e.kind() == std::io::ErrorKind::InvalidData && e.to_string() == "file too large" {
+            problem(LinkState::Unreadable, PAST_WITHIN.to_owned())
+        } else {
+            io_problem(&shown, &solidcraft_io::limits::explain(kind, e))
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1081,6 +1095,10 @@ mod tests {
         std::fs::write(&good, solidcraft_io::write_design(&Document::new("plate")).unwrap()).unwrap();
         let read = read_linked_file(&good, None, false).map(|bytes| solidcraft_io::read_design(&bytes).map(|d| d.name).ok());
         assert_eq!(read, Ok(Some("plate".to_string())));
+        // Read within fewer bytes than it holds, it is refused before more are read; within as many, it is read.
+        let size = std::fs::metadata(&good).unwrap().len() as usize;
+        assert_eq!(read_linked_within(&good, None, false, size - 1).err().map(|e| e.reason), Some(PAST_WITHIN.to_owned()));
+        assert!(read_linked_within(&good, None, false, size).is_ok());
         assert_eq!(link_presence(&good, None), None);
         let state = |file: &Path| read_linked_file(file, None, false).err().map(|e| (e.state, e.reason));
         // Missing: no file there (and the same without reading it).

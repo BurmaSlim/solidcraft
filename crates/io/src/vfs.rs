@@ -56,6 +56,8 @@ mod imp {
             let size = f.metadata()?.len().max(out.len() as u64);
             return Err(Error::new(ErrorKind::InvalidData, FileTooLarge(size)));
         }
+        // A file that shrank after its size was asked keeps no more than it holds.
+        out.shrink_to_fit();
         Ok(out)
     }
     /// Writes the file whole or not at all: the bytes go to a temporary file beside it, which

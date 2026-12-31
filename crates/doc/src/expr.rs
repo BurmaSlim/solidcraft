@@ -372,6 +372,10 @@ impl Value {
     pub fn kind(&self) -> Option<Kind> {
         Kind::of_dims(self.dims())
     }
+    /// Whether `other` is this value, of the same dimensions, within the tolerance configuration rules compare values with.
+    pub fn close_to(&self, other: &Value) -> bool {
+        self.dims() == other.dims() && crate::config::values_close(self.v, other.v)
+    }
     /// Convert to the expected kind (mm, radians, grams, mm³ or mm²); unit-less numbers are read
     /// in the default units.
     pub fn to_kind(self, k: Kind) -> Result<f64, DocError> {

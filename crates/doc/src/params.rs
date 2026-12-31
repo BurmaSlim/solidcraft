@@ -3407,7 +3407,15 @@ impl Document {
     /// Features whose result depends on a parameter (directly or through other parameters).
     pub fn features_using_param(&self, name: &str) -> Vec<u64> {
         let mut unbounded = u64::MAX;
-        self.features_reading(name, &self.reader_index(), &mut unbounded).unwrap_or_default()
+        let found = self.features_reading(name, &self.reader_index(), &mut unbounded).unwrap_or_default();
+        // Tests: the index answers each of them as the scan does.
+        #[cfg(test)]
+        {
+            let (mut free, mut again) = (u64::MAX, u64::MAX);
+            let indexed = self.reference_index(&mut free).and_then(|index| index.features_reading(name, &mut again));
+            assert_eq!(indexed.as_deref(), Some(&found[..]), "the index reads `{name}` as the scan does");
+        }
+        found
     }
 
     /// Each name a parameter's expression reads, with the parameters that read it, so a change
@@ -3499,6 +3507,84 @@ impl Document {
             }
         }
         Some(out)
+    }
+
+    /// What each feature reads, read once, for [`ReferenceIndex::features_reading`] to answer [`Self::features_reading`] for any number
+    /// of names without reading a feature again. What it reads is charged to `budget` before it is read: each feature's names, expressions
+    /// and sketch entries, and the rules a sheet metal or plastic feature reads, once. `None` once `budget` is spent.
+    pub fn reference_index(&self, budget: &mut u64) -> Option<ReferenceIndex> {
+        // The pass that counts what the index reads, then what it reads.
+        *budget = budget.checked_sub(self.reference_extent())?;
+        *budget = budget.checked_sub(self.reference_steps())?;
+        // Its readers keep their names only: what each parameter reads is in its map.
+        let mut readers = self.reader_index();
+        for d in &mut readers.defs {
+            (d.expr, d.unit) = (String::new(), String::new());
+        }
+        let rule_names = |rules: &mut dyn Iterator<Item = BTreeSet<String>>| rules.flatten().collect::<BTreeSet<String>>();
+        let sheet_names = rule_names(&mut self.sheet.rules.iter().map(|r| r.fields().iter().flat_map(|(f, e, _)| rule_references(f, e)).collect()));
+        let plastic_names =
+            rule_names(&mut self.plastic.rules.iter().map(|r| r.fields().iter().flat_map(|(f, e, _)| rule_references(f, e)).collect()));
+        let (mut users, mut exposes) = (BTreeMap::<String, Vec<usize>>::new(), BTreeMap::new());
+        let (mut sheet, mut plastic) = (Vec::new(), Vec::new());
+        for (i, f) in self.features.iter().enumerate() {
+            let mut reads: BTreeSet<String> = f.param_names.iter().cloned().collect();
+            reads.extend(f.kind.expressions().into_iter().flat_map(expr::references));
+            reads.extend(f.kind.size_references());
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                reads.extend(sketch.dimension_params().into_iter().cloned());
+                reads.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
+                reads.extend(sketch.text_exprs().iter().flat_map(|(_, e)| expr::references(e)));
+                reads.extend(sketch.text_word_exprs().iter().flat_map(|e| crate::text_params::references(e)));
+                let driven: Vec<String> = sketch.driven_dimension_params().into_iter().cloned().collect();
+                if !driven.is_empty() {
+                    exposes.insert(i, driven);
+                }
+            }
+            if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
+                reads.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
+            }
+            for name in reads {
+                users.entry(name).or_default().push(i);
+            }
+            if f.kind.is_sheet() {
+                sheet.push(i);
+            }
+            if f.kind.is_plastic() {
+                plastic.push(i);
+            }
+        }
+        let ids = self.features.iter().map(|f| f.id).collect();
+        Some(ReferenceIndex { readers, users, exposes, sheet: (sheet_names, sheet), plastic: (plastic_names, plastic), ids })
+    }
+
+    /// What [`Self::reference_steps`] looks at to count, in steps: its lists, its sketches' entries and every place of a captured joint.
+    pub fn reference_extent(&self) -> u64 {
+        let nested = self.features.iter().map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => {
+                sketch.constraints.len() + sketch.wire_constraints.len() + sketch.links.len() + sketch.points.len() + sketch.patterns.len()
+            }
+            FeatureKind::CapturePosition { joints, .. } => joints.iter().map(|cj| 1 + cj.exprs.len()).sum(),
+            _ => 0,
+        });
+        (1 + self.features.len() + self.params.len() + self.sheet.rules.len() + self.plastic.rules.len() + nested.sum::<usize>()) as u64
+    }
+
+    /// What a pass over everything the design's expressions read takes, in steps: the parameters' definitions, the rules of its sheet
+    /// metal and plastic, and each feature's names, expressions and sketch entries. It counts lengths and reads no expression.
+    pub fn reference_steps(&self) -> u64 {
+        let defs: usize = self.params.iter().map(|p| 1 + p.name.len() + p.expr.len() + p.unit.len()).sum();
+        // The built text parameters' words are read for the names in them.
+        let texts: usize = self.text_params.iter().filter(|t| t.built).map(|t| 1 + t.name.len() + t.text.len()).sum();
+        let rules: usize = self
+            .sheet
+            .rules
+            .iter()
+            .flat_map(|r| r.fields())
+            .chain(self.plastic.rules.iter().flat_map(|r| r.fields()))
+            .map(|(_, e, _)| 1 + e.len())
+            .sum();
+        self.features.iter().fold((defs + texts + rules) as u64, |n, f| n.saturating_add(feature_reads(f) as u64))
     }
 
     /// Add a user parameter (refused when the name exists).
@@ -4461,6 +4547,97 @@ impl ParamReaders {
         let params = self.readers.get(name).into_iter().flatten().map(|&i| self.defs[i].name.as_str());
         let texts = self.text_readers.get(name).into_iter().flatten().map(|&i| self.texts[i].as_str());
         params.chain(texts)
+    }
+
+    /// How many [`Self::of`] gives for `name`.
+    pub fn count(&self, name: &str) -> usize {
+        self.readers.get(name).map_or(0, Vec::len) + self.text_readers.get(name).map_or(0, Vec::len)
+    }
+}
+
+/// What a feature's scan in [`Document::features_reading`] reads: its names, its expressions' bytes and, in a sketch, every entry.
+fn feature_reads(f: &crate::Feature) -> usize {
+    let mut n = 1 + f.param_names.iter().map(|p| 1 + p.len()).sum::<usize>() + f.kind.expressions().iter().map(|e| 1 + e.len()).sum::<usize>();
+    n += f.kind.thread_size().map_or(0, str::len);
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+        n += 2 * (sketch.constraints.len() + sketch.wire_constraints.len() + sketch.links.len()) + sketch.points.len() + sketch.patterns.len();
+        // Its dimensions' names, each copied once as read and once as driven.
+        n += 2 * sketch.dimension_params().iter().chain(&sketch.driven_dimension_params()).map(|p| p.len()).sum::<usize>();
+        n += sketch.text_exprs().iter().map(|(_, e)| e.len()).sum::<usize>() + sketch.text_word_exprs().iter().map(|e| e.len()).sum::<usize>();
+    }
+    if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
+        n += joints.iter().flat_map(|cj| &cj.exprs).map(|e| 1 + e.as_ref().map_or(0, String::len)).sum::<usize>();
+    }
+    n
+}
+
+/// Who reads each name in a design ([`Document::reference_index`]): its parameters' readers, and the features that read each name
+/// directly, in their order.
+pub struct ReferenceIndex {
+    readers: ParamReaders,
+    users: BTreeMap<String, Vec<usize>>,
+    /// The driven dimensions a sketch shows, by its place among the features.
+    exposes: BTreeMap<usize, Vec<String>>,
+    /// The names the sheet metal (plastic) rules read, and the features those rules change.
+    sheet: (BTreeSet<String>, Vec<usize>),
+    plastic: (BTreeSet<String>, Vec<usize>),
+    ids: Vec<u64>,
+}
+
+impl ReferenceIndex {
+    pub fn readers(&self) -> &ParamReaders {
+        &self.readers
+    }
+
+    /// [`Document::features_reading`]'s answer, from the index: each name reached, looked up by its bytes in each map, each feature it
+    /// names, each reader it queues and each feature found is charged to `budget` first. Features are found in their order, and a sketch
+    /// found passes its driven dimensions on to the features after it.
+    pub fn features_reading<'a>(&'a self, name: &'a str, budget: &mut u64) -> Option<Vec<u64>> {
+        use std::cmp::Reverse;
+        let keys = 2 + self.users.len() + self.readers.readers.len() + self.ids.len() + self.sheet.0.len() + self.plastic.0.len();
+        let depth = 1 + u64::from(keys.ilog2());
+        let mut affected: BTreeSet<&str> = BTreeSet::new();
+        let mut queued: BTreeSet<usize> = BTreeSet::new();
+        let mut heap = std::collections::BinaryHeap::new();
+        // Whether the features a rule changes are queued: names reached later are reached at a later sketch, after those.
+        let (mut sheet_queued, mut plastic_queued) = (false, false);
+        // Each name with the feature it was reached at (`None`: the name asked about), which only the features after it see.
+        let mut pending: Vec<(&'a str, Option<usize>)> = vec![(name, None)];
+        let mut found = Vec::new();
+        loop {
+            while let Some((n, from)) = pending.pop() {
+                *budget = budget.checked_sub((1 + n.len() as u64).saturating_mul(4 * depth))?;
+                if !affected.insert(n) {
+                    continue;
+                }
+                let after = |i: &&usize| from.is_none_or(|f| **i > f);
+                let users = self.users.get(n).map_or(&[][..], Vec::as_slice);
+                let rules = [(&self.sheet, &mut sheet_queued), (&self.plastic, &mut plastic_queued)];
+                let changed: Vec<&[usize]> = rules
+                    .into_iter()
+                    .filter(|((names, _), done)| !**done && names.contains(n))
+                    .map(|((_, features), done)| {
+                        *done = true;
+                        features.as_slice()
+                    })
+                    .collect();
+                for list in std::iter::once(users).chain(changed) {
+                    *budget = budget.checked_sub(list.len() as u64)?;
+                    for &i in list.iter().filter(after) {
+                        if queued.insert(i) {
+                            heap.push(Reverse(i));
+                        }
+                    }
+                }
+                *budget = budget.checked_sub(self.readers.count(n) as u64)?;
+                pending.extend(self.readers.of(n).map(|r| (r, from)));
+            }
+            let Some(Reverse(i)) = heap.pop() else { break };
+            found.push(self.ids.get(i).copied().unwrap_or_default());
+            *budget = budget.checked_sub(1 + self.exposes.get(&i).map_or(0, Vec::len) as u64)?;
+            pending.extend(self.exposes.get(&i).into_iter().flatten().map(|d| (d.as_str(), Some(i))));
+        }
+        Some(found)
     }
 }
 

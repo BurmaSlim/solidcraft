@@ -465,7 +465,9 @@ fn hostile_files_are_cut_off_and_a_cancel_between_files_stops_the_listing() {
     let reply = list(&mut s, json!({}));
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
     assert_eq!(reply["truncated"], json!(true), "{}", reply["why"]);
-    assert!(reply["why"].as_str().unwrap().contains("more than one listing gives"), "{}", reply["why"]);
+    // Reading and decoding its 41 MB, then evaluating its parameters, take more than the budget before its rows reach the text limit.
+    let why = reply["why"].as_str().unwrap();
+    assert!(why.contains("more than one listing gives") || why.contains("more work to list"), "{why}");
     assert!(serde_json::to_vec(&reply).unwrap().len() < (40 << 20));
     // Cancel as the disk is asked for the first linked file: no other file is asked for after it, and nothing is listed.
     super::super::ASKED.with(|a| *a.borrow_mut() = (Some(1), Vec::new()));
@@ -611,4 +613,347 @@ fn generated_trees_list_each_value_where_the_drive_puts_it() {
         assert_eq!(got_problems, problems, "seed {seed}");
         assert_eq!(reply["truncated"], json!(false));
     }
+}
+
+/// A hostile tree's listing: within 60 s, cut off, saying why, and a reply under 40 MiB.
+fn cut_off_in_time(s: &mut Session) -> Value {
+    let started = std::time::Instant::now();
+    let reply = list(s, json!({}));
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+    assert_eq!(reply["truncated"], json!(true), "{}", reply["why"]);
+    assert!(reply["why"].as_str().is_some_and(|w| !w.is_empty()), "{}", reply["why"]);
+    assert!(serde_json::to_vec(&reply).unwrap().len() < (40 << 20));
+    reply
+}
+
+#[test]
+fn a_design_with_two_thousand_matched_drive_rules_is_cut_off() {
+    use solidcraft_doc::config::{Column, ConfigRule, RuleCondition, RuleEffect};
+    let dir = folder("rules");
+    design(&dir, "part.sc", &[("h", "10 mm"), ("w", "1 mm")], &[]);
+    let mut s = design(&dir, "master.sc", &[("h", "12 mm")], &[Link("part.sc", "P", true, &[], &[])]);
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| {
+        // Each rule that drives `w` copies the design: a large one.
+        doc.params.extend((0..2_000).map(|i| solidcraft_doc::Param {
+            name: format!("pad{i}"),
+            expr: format!("1 mm{}", " + 0 mm".repeat(400)),
+            unit: "mm".into(),
+            comment: String::new(),
+            model: false,
+        }));
+        doc.configs.columns.push(Column::Param("w".into()));
+        doc.configs.rules = (0..solidcraft_doc::config::MAX_RULES)
+            .map(|i| ConfigRule {
+                id: format!("r{i}"),
+                name: format!("r{i}"),
+                enabled: true,
+                length_unit: None,
+                enforce_on_edit: false,
+                condition: RuleCondition::Always,
+                effect: RuleEffect::DriveParameter { parameter: "w".into(), expression: format!("h + {i} mm") },
+            })
+            .collect();
+    });
+    cut_off_in_time(&mut s);
+}
+
+#[test]
+fn a_measured_value_kept_differs_from_the_models_at_full_precision_not_as_shown() {
+    let dir = folder("exact");
+    design(&dir, "part.sc", &[("big", "1 mm")], &[]);
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Gauge"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "driven": true, "name": "gauge"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.add", json!({"name": "big", "expression": "gauge * 1000000"}));
+    run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+    run(&mut s, "component.insert_design", json!({"path": dir.join("part.sc"), "name": "P"}));
+    run(&mut s, "component.link_parameters", json!({"component": "P", "by_name": true}));
+    assert_eq!(rows(&list(&mut s, json!({})), "big")[0]["state"], json!("current"));
+    // The value the design keeps for `gauge`, as against what its model measures (5 mm).
+    let mut keep = |v: f64| {
+        let doc = std::sync::Arc::make_mut(&mut s.doc);
+        for f in &mut doc.features {
+            if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                sketch.constraints.iter_mut().filter(|c| c.driven_param.as_deref() == Some("gauge")).for_each(|c| c.kind.set_value(v));
+            }
+        }
+        list(&mut s, json!({}))
+    };
+    // Below what is shown (`big` shows the same to six places), but a millionth of a millimetre, multiplied, is a millimetre.
+    let reply = keep(5.000_000_1);
+    // One row: the part takes it by name.
+    assert_eq!((rows(&reply, "big").len(), &rows(&reply, "big")[0]["state"]), (1, &json!("not_worked_out")), "{reply}");
+    // Float noise, inside the tolerance rules compare with, is the same value.
+    let reply = keep(5.0 + 1e-12);
+    assert_eq!(rows(&reply, "big")[0]["state"], json!("current"), "{reply}");
+}
+
+#[test]
+fn ten_thousand_expressions_on_ten_thousand_parameters_are_cut_off_with_no_search_per_name() {
+    let dir = folder("expressions");
+    design(&dir, "part.sc", &[("h", "1 mm")], &[]);
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[Link("part.sc", "P", false, &[], &[("h", "base")])]);
+    let param = |name: String| solidcraft_doc::Param { name, expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false };
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| doc.params.extend((0..10_000).map(|i| param(format!("p{i}")))));
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    for link in doc.links.values_mut() {
+        link.parameter_expressions.extend((0..10_000).map(|i| (format!("p{i}"), format!("base + {i} mm"))));
+    }
+    super::super::super::parameters::SEARCHES.with(|n| n.set(0));
+    cut_off_in_time(&mut s);
+    assert_eq!(super::super::super::parameters::SEARCHES.with(std::cell::Cell::get), 0, "each name is found in one map");
+}
+
+#[test]
+fn a_hundred_thousand_links_with_long_names_are_cut_off() {
+    let dir = folder("links");
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[]);
+    let long = format!("{}/x.sc", ["n"; 2000].join("/"));
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    doc.links.extend((0..100_000u64).map(|i| (1_000_000 + i, solidcraft_doc::DesignLink { path: format!("{i}/{long}"), ..Default::default() })));
+    let reply = cut_off_in_time(&mut s);
+    assert!(reply["placements"].as_array().unwrap().len() < 100_000);
+}
+
+#[test]
+fn a_link_named_by_seven_mebibytes_of_control_characters_is_cut_off_before_its_reply_holds_them() {
+    let dir = folder("escaped");
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[]);
+    let path = format!("{}.sc", "\u{1}".repeat(7 << 20));
+    std::sync::Arc::make_mut(&mut s.doc).links.insert(1_000_000, solidcraft_doc::DesignLink { path, ..Default::default() });
+    let reply = cut_off_in_time(&mut s);
+    assert_eq!(reply["files"].as_array().map(Vec::len), Some(1), "only this design's file");
+}
+
+#[test]
+fn a_sketch_of_a_hundred_thousand_constraints_and_text_expressions_is_cut_off() {
+    let dir = folder("sketch");
+    let mut part = Session::default();
+    run(&mut part, "sketch.create", json!({"plane": "XY", "name": "Big"}));
+    run(&mut part, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+    run(&mut part, "sketch.dimension", json!({"entities": ["l1"], "value": 5, "name": "w"}));
+    run(&mut part, "sketch.finish", json!({}));
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut part, "file.save", json!({"path": dir.join("part.sc")}));
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| {
+        for f in &mut doc.features {
+            if let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                let c = sketch.constraints[0].clone();
+                sketch.constraints.extend(std::iter::repeat_n(c, 100_000));
+                let mut point = sketch.points[0].clone();
+                point.exprs =
+                    Some(Box::new(solidcraft_sketch::PointExprs { x: Some(format!("1 mm{}", " + 1 mm".repeat(64))), y: Some("2 mm".into()) }));
+                sketch.points.extend(std::iter::repeat_n(point, 100_000));
+            }
+        }
+    });
+    let mut s = design(&dir, "master.sc", &[("w", "7 mm")], &[Link("part.sc", "P", true, &[], &[])]);
+    for _ in 0..3 {
+        run(&mut s, "component.insert_design", json!({"path": dir.join("part.sc")}));
+    }
+    cut_off_in_time(&mut s);
+}
+
+#[test]
+fn each_design_is_indexed_once_whatever_its_rows_and_placements() {
+    let dir = folder("indexed");
+    let params: Vec<(String, String)> =
+        (0..200).map(|i| (format!("q{i}"), if i == 0 { "1 mm".into() } else { format!("q{} + 1 mm", i - 1) })).collect();
+    let params: Vec<(&str, &str)> = params.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    design(&dir, "part.sc", &params, &[]);
+    let links: Vec<Link> = ["A", "B", "C", "D", "E"].iter().map(|n| Link("part.sc", n, true, &[], &[])).collect();
+    let mut s = design(&dir, "master.sc", &params, &links);
+    super::super::INDEXES.with(|n| n.set(0));
+    super::super::super::parameters::SEARCHES.with(|n| n.set(0));
+    let reply = list(&mut s, json!({}));
+    assert_eq!(reply["truncated"], json!(false), "{}", reply["why"]);
+    // This design and its one file, whatever the 200 rows and 5 placements: one index each, and no search of a design's list per name.
+    assert_eq!(super::super::INDEXES.with(std::cell::Cell::get), 2);
+    assert_eq!(super::super::super::parameters::SEARCHES.with(std::cell::Cell::get), 0);
+    assert_eq!(rows(&reply, "q0")[0]["used_by"].as_array().unwrap().len(), 2, "{}", rows(&reply, "q0")[0]);
+}
+
+#[test]
+fn a_thousand_refusals_of_one_file_keep_one_text_and_a_count() {
+    let dir = folder("refusals");
+    design(&dir, "refused.sc", &[("v", "1 mm")], &[]);
+    let mut s = design(&dir, "master.sc", &[], &[Link("refused.sc", "R", false, &[], &[])]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    let link = doc.links.values().next().unwrap().clone();
+    doc.links.extend((0..999u64).map(|i| (1_000_000 + i, link.clone())));
+    super::super::REFUSE.with(|r| *r.borrow_mut() = Some(("master.sc".into(), "refused.sc".into())));
+    let (open, by_file) = (BTreeSet::new(), BTreeMap::new());
+    let given = super::super::Given { open: &open, tabs: &[], by_file: &by_file, listing: true };
+    let mut ledger = super::Ledger::new();
+    let (_, facts, edges, _) = super::super::read_all(&s.doc, s.path.as_deref(), &given, None, Some(&mut ledger));
+    super::super::REFUSE.with(|r| *r.borrow_mut() = None);
+    let refused: Vec<_> = edges.iter().filter_map(|e| e.refused.clone()).collect();
+    assert_eq!(refused.len(), 1000);
+    assert!(refused.iter().all(|r| std::sync::Arc::ptr_eq(r, &refused[0])), "one text for the file");
+    assert_eq!(facts.iter().map(|f| f.refusals).max(), Some(1000));
+}
+
+/// The steps a listing takes, before its walk and in all, for 10 placements of the largest design in the repository, with and without a
+/// configuration, and for a generated tree: the budget's measure (`--nocapture` prints them).
+#[test]
+fn ten_placements_of_a_large_design_list_in_full() {
+    let dir = folder("large");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/render/selene/models/SELENE-functional.solidcraft");
+    std::fs::copy(&source, dir.join("large.solidcraft")).unwrap();
+    // Linked through a small part, then to it: a listing reads it and never builds it.
+    design(&dir, "part.sc", &[("h", "1 mm")], &[]);
+    let names: Vec<String> = (0..10).map(|i| format!("L{i}")).collect();
+    let links: Vec<Link> = names.iter().map(|n| Link("part.sc", n, true, &[], &[])).collect();
+    design(&dir, "master.sc", &[("base", "1 mm")], &links);
+    rewrite(&dir.join("master.sc"), &dir.join("master.sc"), |doc| doc.links.values_mut().for_each(|l| l.path = "large.solidcraft".into()));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": dir.join("master.sc")}));
+    let reply = list(&mut s, json!({}));
+    let spent = super::super::SPENT.with(std::cell::Cell::get);
+    println!("10 placements of SELENE: discovery {}, walk and used_by {}, of {}", spent.0, spent.1 - spent.0, super::BUDGET);
+    assert_eq!(reply["truncated"], json!(false), "{}", reply["why"]);
+    // Each placement in a configuration of its design.
+    let mut large = Session::default();
+    run(&mut large, "doc.open", json!({"path": dir.join("large.solidcraft")}));
+    let cells = vec![String::new(); large.doc.configs.columns.len()];
+    let row = std::sync::Arc::make_mut(&mut large.doc).add_configuration_row("Only".into(), cells).unwrap();
+    let identity = large.doc.configs.row_identity(row);
+    run(&mut large, "file.save", json!({"path": dir.join("large.solidcraft")}));
+    for link in std::sync::Arc::make_mut(&mut s.doc).links.values_mut() {
+        (link.configuration, link.configuration_identity) = (Some(row), identity);
+    }
+    let reply = list(&mut s, json!({}));
+    let spent = super::super::SPENT.with(std::cell::Cell::get);
+    let listed = reply["placements"].as_array().unwrap().iter().filter(|p| p["state"] != json!("truncated")).count();
+    println!(
+        "10 placements of SELENE, configured: discovery {}, walk and used_by {}, {listed} of 11 placements, why {}",
+        spent.0,
+        spent.1 - spent.0,
+        reply["why"]
+    );
+    // 500 placements of a design of a megabyte, as they are.
+    let text = |i| solidcraft_doc::text_params::TextParam { name: format!("t{i}"), text: "x".repeat(4000), comment: String::new(), built: false };
+    design(&dir, "master.sc", &[], &[Link("part.sc", "P", false, &[], &[])]);
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| doc.text_params = (0..250).map(text).collect());
+    let reply = list(&mut placed(&dir, 500), json!({}));
+    let spent = super::super::SPENT.with(std::cell::Cell::get);
+    println!("500 placements of a megabyte: discovery {}, walk and used_by {}, why {}", spent.0, spent.1 - spent.0, reply["why"]);
+    assert_eq!(reply["truncated"], json!(false), "{}", reply["why"]);
+}
+
+#[test]
+fn a_text_unit_padded_by_a_mebibyte_is_read_once_and_charged_at_each_placement() {
+    let dir = folder("text-unit");
+    design(&dir, "part.sc", &[("h", "10 mm")], &[]);
+    design(&dir, "master.sc", &[], &[Link("part.sc", "P", false, &[], &[])]);
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| doc.params.iter_mut().for_each(|p| p.unit = format!("text{}", " ".repeat(1 << 20))));
+    let reply = cut_off_in_time(&mut placed(&dir, 9_000));
+    assert!(reply["placements"].as_array().unwrap().len() < 1000, "{}", reply["why"]);
+    // Below a parent its link drives, a number's unit as long, found by name for each of 5,000 parameters of its name.
+    design(&dir, "mid.sc", &[("mid_v", "1 mm"), ("h", "1 mm")], &[Link("part.sc", "P", true, &[], &[])]);
+    design(&dir, "master.sc", &[], &[Link("mid.sc", "M", false, &[], &[("mid_v", "2 mm")])]);
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| {
+        let first = solidcraft_doc::Param { unit: format!("mm{}", " ".repeat(1 << 20)), ..doc.params[0].clone() };
+        doc.params =
+            std::iter::once(first).chain(std::iter::repeat_n(solidcraft_doc::Param { unit: "mm".into(), ..doc.params[0].clone() }, 5000)).collect();
+    });
+    let reply = cut_off_in_time(&mut placed(&dir, 9_000));
+    assert!(reply["placements"].as_array().unwrap().len() < 1000, "{}", reply["why"]);
+    // Placed by name, a model parameter of the name first, and after it the user one with the long unit.
+    design(&dir, "master.sc", &[("h", "1 mm")], &[Link("part.sc", "P", true, &[], &[])]);
+    rewrite(&dir.join("part.sc"), &dir.join("part.sc"), |doc| {
+        doc.params = vec![solidcraft_doc::Param { unit: "mm".into(), model: true, ..doc.params[0].clone() }, doc.params[0].clone()];
+    });
+    let reply = cut_off_in_time(&mut placed(&dir, 9_000));
+    assert!(reply["placements"].as_array().unwrap().len() < 1000, "{}", reply["why"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_short_name_through_a_long_folder_is_charged_by_what_it_resolves_to() {
+    let dir = folder("long-folder");
+    let long = (0..15).fold(dir.clone(), |d, i| d.join(format!("{i}{}", "d".repeat(200))));
+    std::fs::create_dir_all(&long).unwrap();
+    std::os::unix::fs::symlink(&long, dir.join("a")).unwrap();
+    design(&long, "part.sc", &[("h", "10 mm")], &[]);
+    design(&dir, "master.sc", &[], &[Link("a/part.sc", "P", false, &[], &[])]);
+    let mut s = placed(&dir, 2_000);
+    std::sync::Arc::make_mut(&mut s.doc).links.values_mut().for_each(|l| l.path = "a/part.sc".into());
+    list(&mut s, json!({}));
+    assert!(super::super::SPENT.with(std::cell::Cell::get).0 > 2_000 * 8 * 3_000);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_there_that_cannot_be_read_uses_up_the_listing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = folder("unreadable-file");
+    design(&dir, "part.sc", &[("h", "10 mm")], &[]);
+    design(&dir, "other.sc", &[("o_v", "1 mm")], &[]);
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[Link("part.sc", "P", false, &[], &[]), Link("other.sc", "O", false, &[], &[])]);
+    // A directory in place of a file is refused as before, and the listing goes on.
+    std::fs::remove_file(dir.join("other.sc")).unwrap();
+    std::fs::create_dir(dir.join("other.sc")).unwrap();
+    let reply = list(&mut s, json!({}));
+    assert_eq!((&reply["truncated"], &reply["placements"][place(&reply, &["O"])]["state"]), (&json!(false), &json!("unreadable")));
+    std::fs::set_permissions(dir.join("part.sc"), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(dir.join("part.sc")).is_err() {
+        assert_eq!(list(&mut s, json!({}))["why"], json!(super::WORK));
+    }
+}
+
+#[test]
+fn the_index_of_long_model_expressions_counts_what_it_keeps() {
+    let dir = folder("kept-index");
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[]);
+    let model = |i: usize| solidcraft_doc::Param {
+        name: format!("m{i}"),
+        expr: format!("{}{i}", "x".repeat(4000)),
+        unit: "mm".into(),
+        comment: String::new(),
+        model: true,
+    };
+    std::sync::Arc::make_mut(&mut s.doc).params.extend((0..5000).map(model));
+    assert_eq!(cut_off_in_time(&mut s)["why"], json!(super::MORE));
+}
+
+#[test]
+fn every_place_of_a_captured_joint_is_charged() {
+    let dir = folder("captured");
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    let joint = solidcraft_doc::CapturedJoint { joint: 1, values: Vec::new(), exprs: vec![None; 64] };
+    let kind = solidcraft_doc::FeatureKind::CapturePosition { moves: Vec::new(), joints: vec![joint; 100_000] };
+    let first = doc.features[0].clone();
+    doc.features.push(solidcraft_doc::Feature { id: 1 << 40, kind, ..first });
+    list(&mut s, json!({}));
+    let spent = super::super::SPENT.with(std::cell::Cell::get);
+    assert!(spent.1 - spent.0 > 6_400_000, "{spent:?}");
+}
+
+#[test]
+fn a_solve_is_charged_by_its_sketchs_whole_saved_text() {
+    let mut sketch = solidcraft_sketch::Sketch::default();
+    sketch.wires.push(serde_json::from_value(json!({"id": "w", "pts": vec![[0.0, 0.0, 0.0]; 1000]})).unwrap());
+    let long = "t".repeat(5000);
+    let equation = json!({"curve": "c", "y": long, "start": "0", "end": "1", "tolerance": 0.1, "variable_unit": "number"});
+    sketch.equations.push(serde_json::from_value(equation).unwrap());
+    sketch.groups.push(serde_json::from_value(json!({"id": "g", "curves": vec!["c"; 5000], "axis": "a", "length": 1.0, "points": []})).unwrap());
+    assert!(super::sketch_size(&sketch) > 26_000);
+}
+
+#[test]
+fn a_root_path_of_control_characters_and_a_filter_of_forty_mebibytes_are_kept_within_the_reply() {
+    let dir = folder("root-path");
+    let mut s = design(&dir, "master.sc", &[("base", "1 mm")], &[]);
+    s.path = Some(dir.join(format!("{}.sc", "\u{1}".repeat(7 << 20))).display().to_string());
+    cut_off_in_time(&mut s);
+    // Plain, and short enough for the reply once, not for each copy the listing holds.
+    s.path = Some(dir.join(format!("{}.sc", "a".repeat(12 << 20))).display().to_string());
+    assert_eq!(cut_off_in_time(&mut s)["why"], json!(super::MORE));
+    s.path = Some(dir.join("master.sc").display().to_string());
+    let reply = list(&mut s, json!({"filter": "b".repeat(40 << 20)}));
+    assert!(reply["truncated"] == json!(true) && serde_json::to_vec(&reply).unwrap().len() < (40 << 20));
 }

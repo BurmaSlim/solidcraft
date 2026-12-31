@@ -456,6 +456,7 @@ pub use params::DrivenParam;
 pub use params::ParamReaders;
 pub use params::ParamRow;
 pub use params::ParamUser;
+pub use params::ReferenceIndex;
 pub use params::UserParameterGroup;
 pub use params::UserParameterGroups;
 pub use params::cycles;

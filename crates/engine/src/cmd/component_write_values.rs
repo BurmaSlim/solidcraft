@@ -113,6 +113,10 @@ pub(super) struct FileFacts {
     pub missing: bool,
     /// A listing's read: not read, past what one listing reads ([`MAX_LISTED_FILES`], [`MAX_LISTED_BYTES`]).
     pub cut: bool,
+    /// A listing's read: the bytes its design expands to without its saved model, as a copy of it is charged.
+    pub expanded: u64,
+    /// A listing's read: how many of its links' names are refused, which keep the first one's text.
+    pub refusals: usize,
 }
 
 /// A file prepared in memory at the new values.
@@ -664,7 +668,8 @@ struct Edge {
     child: Option<usize>,
     /// Its name, whole.
     whole: PathBuf,
-    refused: Option<String>,
+    /// Why its name is refused: in a listing, the first refusal of its file stands for the others.
+    refused: Option<std::sync::Arc<str>>,
     named_otherwise: bool,
 }
 
@@ -960,7 +965,7 @@ fn gather(s: &Session, request: &Request, tabs: &[String], given: &[TabSnapshot]
         }
     }
     let read = Given { open: &open, tabs: given, by_file: &by_file, listing: false };
-    let (mut nodes, mut facts, edges, mut stamps) = read_all(&s.doc, s.path.as_deref(), &read, own.as_ref());
+    let (mut nodes, mut facts, edges, mut stamps) = read_all(&s.doc, s.path.as_deref(), &read, own.as_ref(), None);
     // What each tab given records and names in its live design, whatever its own row: two tabs of one file, or one that can't be written,
     // still hold their records. Its own backup is what its file was: a file this call would replace there is left out.
     let mut tab_names: Vec<(String, BTreeSet<String>)> = Vec::new();
@@ -1088,6 +1093,7 @@ fn read_all(
     path: Option<&str>,
     given: &Given,
     own: Option<&String>,
+    mut ledger: Option<&mut all_designs::Ledger>,
 ) -> (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<(String, Option<FileStamp>)>) {
     let (mut nodes, mut facts, mut edges, mut stamps): (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<_>) = Default::default();
     let (mut read_bytes, cap) = (0usize, MAX_LISTED_BYTES);
@@ -1098,6 +1104,11 @@ fn read_all(
     // A file is one node by its real path, whatever refuses one of its names: a refusal is its placement's.
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
     let mut todo: Vec<Option<usize>> = vec![None];
+    // A listing's first refusal of each file, which its other refused names keep instead of their own.
+    let mut first_refusal: BTreeMap<Option<usize>, std::sync::Arc<str>> = BTreeMap::new();
+    // The longest real spelling a name has resolved to: each name's work is reserved as long as that or its own spelling, whichever is
+    // longer, and any more charged as it is made.
+    let mut longest = 0;
     while let Some(owner) = todo.pop() {
         let links_left = if given.listing { MAX_LISTED_LINKS.saturating_sub(edges.len()) } else { usize::MAX };
         if !going(&owner) || links_left == 0 {
@@ -1105,6 +1116,10 @@ fn read_all(
         }
         let from = owner.map(|o| facts[o].path.clone()).or_else(|| path.map(str::to_owned));
         let Some(doc) = owner.map_or(Some(design), |o| nodes[o].doc.as_ref()) else { continue };
+        // Its path, its features by id and its links, each a step.
+        if !all_designs::take(&mut ledger, (1 + from.as_ref().map_or(0, String::len) + doc.features.len() + doc.links.len()) as u64, 0) {
+            break;
+        }
         let mut followed = Vec::new();
         // Each feature by its id, the first of an id as `Document::feature` finds it, once for all of the design's links.
         let mut features = BTreeMap::new();
@@ -1123,9 +1138,17 @@ fn read_all(
             // whose linked bodies are gone still names its file.
             let feature = features.get(&link.feature).filter(|f| f.component == *component).map(|f| &f.kind);
             let gone = !matches!(feature, Some(FeatureKind::Import { .. }));
+            if !all_designs::take(&mut ledger, 1 + link.path.len() as u64, link.path.len()) {
+                break;
+            }
             followed.push((*component, link.path.clone(), link.feature, gone));
         }
         for (component, name, feature, gone) in followed.into_iter().take_while(going) {
+            // A name is resolved, refused, made absolute and compared, each through its folder and the folder it is linked from.
+            let reserved = (1 + from.as_ref().map_or(0, String::len) + name.len()).max(longest);
+            if !all_designs::take(&mut ledger, 8 * reserved as u64, 0) {
+                break;
+            }
             let from = from.as_deref();
             // A listing refuses what a link refuses, both spellings, before anything else is asked.
             let refused_name = given.listing.then(|| super::link_refused(from, &name).err()).flatten().map(|e| e.to_string());
@@ -1134,20 +1157,34 @@ fn read_all(
             let refused = refused_name
                 .or_else(|| refused(from, &name))
                 .or_else(|| gone.then(|| format!("its linked bodies (feature {feature}) are gone; break the link or insert the design again")));
+            let refused: Option<std::sync::Arc<str>> = refused.map(Into::into);
             let named_otherwise = matches!(&file, Named::File(real) if *real != compared(&whole));
+            let resolved = match &file {
+                Named::File(p) | Named::Refused(p) => p.len(),
+            };
+            if !all_designs::take(&mut ledger, 8 * resolved.saturating_sub(reserved) as u64, 0) {
+                break;
+            }
+            longest = longest.max(resolved);
             let child = match &file {
                 Named::File(path) if Some(path) == own => {
                     if owner.is_none() && !given.listing {
                         continue;
                     }
-                    stamps.push((whole.display().to_string(), stamp(&whole.display().to_string())));
+                    stamps.extend((!given.listing).then(|| (whole.display().to_string(), stamp(&whole.display().to_string()))));
                     None
                 }
                 Named::File(path) | Named::Refused(path) => Some(match index.get(path) {
                     // Read now through a name that is not refused, when every name before it was.
                     Some(&at) if matches!(file, Named::File(_)) && matches!(nodes[at].named, Named::Refused(_)) => {
+                        let refusals = facts[at].refusals;
                         let kept;
-                        (nodes[at], facts[at], kept) = read_node(given, &file, &whole, from, cap.saturating_sub(read_bytes));
+                        let node = read_node(given, &file, &whole, from, cap.saturating_sub(read_bytes), &mut ledger);
+                        if all_designs::spent(&ledger) {
+                            break;
+                        }
+                        (nodes[at], facts[at], kept) = node;
+                        facts[at].refusals = refusals;
                         read_bytes = read_bytes.saturating_add(kept);
                         todo.push(Some(at));
                         at
@@ -1159,7 +1196,10 @@ fn read_all(
                         nodes.len() - 1
                     }),
                     None => {
-                        let (node, f, kept) = read_node(given, &file, &whole, from, cap.saturating_sub(read_bytes));
+                        let (node, f, kept) = read_node(given, &file, &whole, from, cap.saturating_sub(read_bytes), &mut ledger);
+                        if all_designs::spent(&ledger) {
+                            break;
+                        }
                         read_bytes = read_bytes.saturating_add(kept);
                         index.insert(path.clone(), nodes.len());
                         todo.push(Some(nodes.len()));
@@ -1169,8 +1209,21 @@ fn read_all(
                     }
                 }),
             };
-            // A listing asks nothing more of a link's file by this name.
+            // A listing asks nothing more of a link's file by this name, and keeps one refusal of each file.
             let whole = if given.listing { PathBuf::new() } else { whole };
+            let refused = match refused {
+                Some(why) if given.listing => {
+                    let kept = first_refusal.entry(child).or_insert_with(|| why.clone()).clone();
+                    if std::sync::Arc::ptr_eq(&kept, &why) && !all_designs::take(&mut ledger, 0, why.len()) {
+                        break;
+                    }
+                    if let Some(c) = child.and_then(|c| facts.get_mut(c)) {
+                        c.refusals = c.refusals.saturating_add(1);
+                    }
+                    Some(kept)
+                }
+                other => other,
+            };
             edges.push(Edge { owner, component, child, whole, refused, named_otherwise });
         }
     }
@@ -1182,25 +1235,44 @@ fn read_all(
 /// disk are read for what the links that record them compare. A listing keeps no file past `left` bytes, counted with what it expands to: one
 /// whose stamp says it is larger is not read, one that expands past is not read as a design, and either is cut off. With the bytes it
 /// keeps: all that are left once one is cut off, so that no other file is read.
-fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>, left: usize) -> (Node, FileFacts, usize) {
+fn read_node(
+    given: &Given,
+    file: &Named,
+    whole: &Path,
+    from: Option<&str>,
+    left: usize,
+    ledger: &mut Option<&mut all_designs::Ledger>,
+) -> (Node, FileFacts, usize) {
     let path = match file {
         Named::File(path) | Named::Refused(path) => path.clone(),
     };
     // A refused name is never read.
     let reads = matches!(file, Named::File(_));
+    let off = |named: Named, path: String| {
+        let node = Node { named, read: None, doc: None, prepared: None, tab: None, content: None };
+        (node, FileFacts { path, cut: true, ..FileFacts::default() }, usize::MAX)
+    };
+    // A listing keeps its path five times (its facts, its node, its index, its read and its stamp), as the reply writes it, then asks
+    // the disk for its stamp. One past the listing's limits keeps nothing of it.
+    if !all_designs::take(ledger, 1 + (path.len() + whole.as_os_str().len()) as u64, 5 * all_designs::sized(&[&path]).max(whole.as_os_str().len())) {
+        return off(Named::Refused(String::new()), String::new());
+    }
     let seen = reads.then(|| {
         let name = whole.display().to_string();
         let then = stamp(&name);
         (name, then)
     });
-    let cut = |path| {
-        (
-            Node { named: file.clone(), read: None, doc: None, prepared: None, tab: None, content: None },
-            FileFacts { path, cut: true, ..FileFacts::default() },
-            usize::MAX,
-        )
-    };
+    let cut = |path| off(file.clone(), path);
     if given.listing && seen.as_ref().and_then(|(_, then)| then.as_ref()).is_some_and(|then| then.len > left as u64) {
+        return cut(path);
+    }
+    // The read is charged first all it may read, the work left within the listing's bytes, and given back what it did not read: all when
+    // it is refused before it is read. A file there that can't be read uses up the rest: the listing stops after it.
+    let within = match given.listing {
+        true => usize::try_from(all_designs::left(ledger)).unwrap_or(usize::MAX).min(left),
+        false => usize::MAX,
+    };
+    if reads && !all_designs::take(ledger, within as u64, 0) {
         return cut(path);
     }
     let mut missing = false;
@@ -1210,20 +1282,40 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>, left
             solidcraft_doc::progress::item(Some((&Path::new(&path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned()), 0, 0)));
         }
         asked_of(whole);
-        let (read, gone) = super::read_link_kind(whole, from, false);
+        let (read, gone) = super::read_link_kind(whole, from, false, within);
         missing = gone;
         read.map_err(|e| e.to_string())
     });
-    let bytes = read.as_ref().and_then(|read| read.as_ref().ok());
-    let kept = if given.listing {
-        bytes.map_or(0, |bytes| bytes.len().saturating_add(solidcraft_io::design_expanded_size(bytes).try_into().unwrap_or(usize::MAX)))
-    } else {
-        0
-    };
-    if kept > left {
+    // Past the work left, the listing stops; past its bytes, the file is cut off.
+    if matches!(&read, Some(Err(why)) if why == super::super::design_link::PAST_WITHIN) {
+        if within < left {
+            all_designs::take(ledger, u64::MAX, 0);
+        }
         return cut(path);
     }
-    let digest = bytes.map(|bytes| DesignLink::file_digest(bytes));
+    let bytes = read.as_ref().and_then(|read| read.as_ref().ok());
+    let exists = seen.as_ref().is_some_and(|(_, then)| then.is_some());
+    // Refused before a byte is read: no file there, or none that is a regular file or a design. Any other failure may have read some.
+    let pre_read = |why: &String| why.ends_with(": not a regular file") || why.ends_with(&format!(": not a .{} design", solidcraft_io::DESIGN_EXT));
+    let before = missing || (!exists && matches!(&read, Some(Err(why)) if pre_read(why)));
+    let unread = bytes.map_or(if before { within } else { 0 }, |b| within.saturating_sub(b.len()));
+    all_designs::give(ledger, if reads { unread as u64 } else { 0 });
+    if reads && bytes.is_none() && !before && exists {
+        let rest = all_designs::left(ledger);
+        all_designs::take(ledger, rest, 0);
+    }
+    // Then, before it is decoded, what it expands to, read from its directory within its bytes.
+    if given.listing && !all_designs::take(ledger, bytes.map_or(0, |b| b.len() as u64), 0) {
+        return cut(path);
+    }
+    // Kept within the listing's bytes as it all expands; decoded, and copied after, as its bytes and its design without its saved model.
+    let (all, expanded) = bytes.filter(|_| given.listing).map_or((0, 0), |b| solidcraft_io::design_expanded_sizes(b));
+    let kept = if given.listing { bytes.map_or(0, |bytes| bytes.len().saturating_add(all.try_into().unwrap_or(usize::MAX))) } else { 0 };
+    if kept > left || (given.listing && !all_designs::take(ledger, expanded.saturating_add(bytes.map_or(0, |b| b.len() as u64)), 0)) {
+        return cut(path);
+    }
+    // A listing digests what it needs of a file as its links ask.
+    let digest = bytes.filter(|_| !given.listing).map(|bytes| DesignLink::file_digest(bytes));
     let doc = bytes.map(|bytes| super::read_document(Path::new(&path), bytes, false).map(|(doc, _)| doc).map_err(|e| e.to_string()));
     let unreadable = match (&read, &doc) {
         (Some(Err(why)), _) | (_, Some(Err(why))) => Some(why.clone()),
@@ -1231,7 +1323,7 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>, left
     };
     let mut doc = doc.and_then(std::result::Result::ok);
     let disk = seen.as_ref().and_then(|(_, then)| *then);
-    let mut f = FileFacts { digest, seen, missing, ..FileFacts::default() };
+    let mut f = FileFacts { digest, seen, missing, expanded, ..FileFacts::default() };
     let mut carries = !given.listing && bytes.is_some_and(|bytes| signed(bytes));
     // Its own links and its drawings' sources, as it names them: a tab's file as saved still names them too.
     let names = |doc: &Document| -> BTreeSet<String> { link_paths(doc).filter_map(|name| linked_file(Some(&path), name)).collect() };
@@ -1280,6 +1372,9 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>, left
             }
         }
         f.text.extend(doc.text_params.iter().map(|t| t.name.clone()));
+    }
+    if given.listing && !all_designs::take(ledger, 0, unreadable.as_ref().map_or(0, String::len)) {
+        return cut(path);
     }
     (f.path, f.unreadable) = (path, unreadable);
     let read = read.and_then(std::result::Result::ok).map(|bytes| Read { file: whole.to_path_buf(), bytes, disk });
@@ -1451,7 +1546,7 @@ fn placement_facts(s: &Session, nodes: &[Node], facts: &[FileFacts], e: &Edge, a
         name: owner.components.iter().find(|c| c.id == e.component).map_or_else(|| e.component.to_string(), |c| c.name.clone()),
         owner: e.owner.map(|o| facts[o].path.clone()),
         linked: e.whole.display().to_string(),
-        refused: e.refused.clone(),
+        refused: e.refused.as_deref().map(str::to_owned),
         kept: kept(owner, link, as_read, f.unreadable.as_deref(), node.doc.as_ref()).or(tree),
         as_read,
         named_otherwise: e.named_otherwise,
@@ -2160,6 +2255,10 @@ thread_local! {
     pub(super) static FAIL_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: how many times a listing has worked out a file's digests.
     pub(super) static DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times a listing has built a design's index of who reads each name.
+    pub(super) static INDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the steps one listing took, before its walk and in all.
+    pub(super) static SPENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
     /// Tests: the most bytes one listing keeps.
     pub(super) static LISTED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests: Cancel comes as the disk is asked for the file of this number; the files asked for.

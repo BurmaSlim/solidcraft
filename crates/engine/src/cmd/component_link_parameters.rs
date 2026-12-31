@@ -220,6 +220,7 @@ fn reported(text: &str) -> Option<f64> {
 }
 
 /// This design's parameter values, to work out a link's expressions in.
+#[derive(Clone)]
 pub(super) struct Host {
     pub(super) values: BTreeMap<String, expr::Value>,
     /// The names of this design's user parameters, for a link that sets parameters by name.
@@ -311,7 +312,76 @@ pub(in crate::cmd) fn read_document(
 
 /// Whether `param` is one a link can set: a number user parameter.
 pub(super) fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::Param) -> bool {
-    !param.model && !solidcraft_doc::text_params::is_text_unit(&param.unit) && doc.text_param(&param.name).is_none()
+    settable_by(doc, None, param)
+}
+
+fn settable_by(doc: &solidcraft_doc::Document, names: Option<&Names>, param: &solidcraft_doc::Param) -> bool {
+    !param.model && !text_at(doc, names, names.and_then(|n| n.params.get(&param.name).copied()), param)
+}
+
+/// Whether `param`, the `i`th of `doc`, is a text one by its unit or its name: from `names`, which reads each unit once.
+pub(super) fn text_at(doc: &solidcraft_doc::Document, names: Option<&Names>, i: Option<usize>, param: &solidcraft_doc::Param) -> bool {
+    match names.zip(i).and_then(|(n, i)| n.text.get(i)) {
+        Some(&text) => text,
+        None => solidcraft_doc::text_params::is_text_unit(&param.unit) || is_text(doc, names, &param.name),
+    }
+}
+
+/// A design's parameters by name, for a listing's many lookups: the first parameter of each name, as [`solidcraft_doc::Document::param`]
+/// finds it, and its text parameters' names. Built once for a design as read; a configuration or a link's values change expressions, never
+/// which parameters there are.
+pub(super) struct Names {
+    params: BTreeMap<String, usize>,
+    texts: std::collections::BTreeSet<String>,
+    /// Whether each parameter is a text one, by its unit or its name.
+    text: Vec<bool>,
+}
+
+impl Names {
+    pub(super) fn of(doc: &solidcraft_doc::Document) -> Names {
+        let mut params = BTreeMap::new();
+        for (i, p) in doc.params.iter().enumerate() {
+            params.entry(p.name.clone()).or_insert(i);
+        }
+        let texts: std::collections::BTreeSet<String> = doc.text_params.iter().map(|t| t.name.clone()).collect();
+        let text = doc.params.iter().map(|p| solidcraft_doc::text_params::is_text_unit(&p.unit) || texts.contains(&p.name)).collect();
+        Names { params, texts, text }
+    }
+
+    /// Whether `name` is one of its text parameters'.
+    pub(super) fn is_text(&self, name: &str) -> bool {
+        self.texts.contains(name)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`link_values`] searched its design's lists for a name.
+    pub(super) static SEARCHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The parameter `name` of `doc`: from `names`, or a search.
+fn find<'d>(doc: &'d solidcraft_doc::Document, names: Option<&Names>, name: &str) -> Option<&'d solidcraft_doc::Param> {
+    match names.and_then(|n| n.params.get(name)).and_then(|&i| doc.params.get(i)).filter(|p| p.name == name) {
+        Some(p) => Some(p),
+        None if names.is_some_and(|n| !n.params.contains_key(name)) => None,
+        None => {
+            #[cfg(test)]
+            SEARCHES.with(|c| c.set(c.get() + 1));
+            doc.param(name)
+        }
+    }
+}
+
+fn is_text(doc: &solidcraft_doc::Document, names: Option<&Names>, name: &str) -> bool {
+    match names {
+        Some(n) => n.is_text(name),
+        None => {
+            #[cfg(test)]
+            SEARCHES.with(|c| c.set(c.get() + 1));
+            doc.text_param(name).is_some()
+        }
+    }
 }
 
 /// How a link gives one parameter of its design a value ([`link_values`]).
@@ -333,9 +403,11 @@ pub(super) fn plain_values(link: &DesignLink) -> BTreeMap<String, String> {
 
 /// The values `link` gives `doc`, its design, worked out in `host`'s design as the drive works them out: on top of `plain`, its plain
 /// values, each expression, then each number user parameter it takes by name; with how each worked-out one was given. `strict` (the
-/// link's settings are being set): a kept parameter must be one the link could set. `shown` names the design in what is said.
+/// link's settings are being set): a kept parameter must be one the link could set. `shown` names the design in what is said. `names`:
+/// the design's parameters found by name in one map, else each searched for.
 pub(super) fn link_values<'a>(
     doc: &'a solidcraft_doc::Document,
+    names: Option<&Names>,
     link: &'a DesignLink,
     plain: BTreeMap<String, String>,
     strict: bool,
@@ -344,7 +416,7 @@ pub(super) fn link_values<'a>(
 ) -> Result<(BTreeMap<String, String>, Vec<(&'a str, Took)>)> {
     let parameters = &link.parameter_expressions;
     let kept = &link.parameters_kept;
-    if strict && let Some(name) = kept.iter().find(|name| !doc.param(name).is_some_and(|p| settable(doc, p))) {
+    if strict && let Some(name) = kept.iter().find(|name| !find(doc, names, name).is_some_and(|p| settable_by(doc, names, p))) {
         return Err(EngineError::Other(format!("{shown} has no number user parameter `{name}` to keep")));
     }
     // Each parameter to set: its name, its expression, and whether it is set by its name.
@@ -353,8 +425,10 @@ pub(super) fn link_values<'a>(
         wanted.extend(
             doc.params
                 .iter()
-                .filter(|p| settable(doc, p) && !parameters.contains_key(&p.name) && !kept.contains(&p.name) && host.user.contains(&p.name))
-                .map(|p| (p.name.as_str(), p.name.as_str(), true)),
+                .enumerate()
+                .filter(|&(i, p)| !p.model && !text_at(doc, names, Some(i), p))
+                .filter(|(_, p)| !parameters.contains_key(&p.name) && !kept.contains(&p.name) && host.user.contains(&p.name))
+                .map(|(_, p)| (p.name.as_str(), p.name.as_str(), true)),
         );
     }
     // The plain values the link gives (`component.set_link_parameters`) stay as given; the ones
@@ -365,11 +439,11 @@ pub(super) fn link_values<'a>(
     }
     let mut took = Vec::with_capacity(wanted.len());
     for (name, e, named) in wanted {
-        let param = doc.param(name).ok_or_else(|| EngineError::Other(format!("{shown} has no user parameter `{name}`")))?;
+        let param = find(doc, names, name).ok_or_else(|| EngineError::Other(format!("{shown} has no user parameter `{name}`")))?;
         if param.model {
             return Err(EngineError::Other(format!("`{name}` in {shown} belongs to a dimension or feature input: a link sets user parameters only")));
         }
-        if solidcraft_doc::text_params::is_text_unit(&param.unit) || doc.text_param(name).is_some() {
+        if text_at(doc, names, names.and_then(|n| n.params.get(name).copied()), param) {
             return Err(EngineError::Other(format!("`{name}` in {shown} is a text parameter: a link sets number parameters only")));
         }
         let value = if named { host.named(e, param.kind(), &param.unit) } else { host.value(e, param.kind(), &param.unit) };
@@ -414,7 +488,7 @@ fn driven_bodies(
         }
         doc.apply_configuration(row).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     }
-    let (applied, took) = link_values(&doc, link, super::link_parameters::parameters_map(configuration), strict, host, &shown)?;
+    let (applied, took) = link_values(&doc, None, link, super::link_parameters::parameters_map(configuration), strict, host, &shown)?;
     // What the drive has to say: a parameter that keeps its own value, and what the linked
     // design's own links said. It goes to the reply of the command that set the link going
     // (with the link's bodies) and to this thread's report, for a value edit's `link_warnings`.

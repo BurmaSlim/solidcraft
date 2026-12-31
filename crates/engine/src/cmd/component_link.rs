@@ -26,7 +26,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 use super::CommandSpec;
 use super::design_link::{
     CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
+    link_presence, link_stat, link_target, read_linked_file, read_linked_within, real_file, resolve, same_file, same_link_target, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -2476,11 +2476,11 @@ fn remember_read(
 /// The bytes of the source at `file`, which must not be the design saved at `own`.
 /// `any`: an importer plugin's file, which may have any name.
 fn read_link(file: &Path, own: Option<&str>, any: bool) -> Result<Vec<u8>> {
-    read_link_kind(file, own, any).0
+    read_link_kind(file, own, any, usize::MAX).0
 }
 
-/// [`read_link`], and whether it failed because no file is there.
-fn read_link_kind(file: &Path, own: Option<&str>, any: bool) -> (Result<Vec<u8>>, bool) {
+/// [`read_link`] of at most `within` bytes ([`read_linked_within`]), and whether it failed because no file is there.
+fn read_link_kind(file: &Path, own: Option<&str>, any: bool, within: usize) -> (Result<Vec<u8>>, bool) {
     let shown = file.display().to_string();
     // A network location only when its server is allowed, a device never: judged from the text
     // before anything is asked of the disk (on Windows, resolving or reading `\\host\share\x`
@@ -2490,7 +2490,7 @@ fn read_link_kind(file: &Path, own: Option<&str>, any: bool) -> (Result<Vec<u8>>
     if reachable && let Some(own) = own.filter(|o| same_file(Path::new(o), file)) {
         return (Err(component_cycle_error([absolute(Path::new(own)), file.to_path_buf()])), false);
     }
-    match read_linked_file(file, own, any) {
+    match read_linked_within(file, own, any, within) {
         Ok(bytes) => (Ok(bytes), false),
         Err(e) => (Err(EngineError::Other(e.reason)), e.state == LinkState::Missing),
     }
