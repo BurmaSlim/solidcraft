@@ -122,9 +122,8 @@ pub enum WriteReason {
     Newer,
     /// It is signed: not written yet.
     Signed,
-    /// It links files of its own: not written yet.
-    LinksFiles,
-    /// It or its backup is open in a tab, or its backup is a file this design links.
+    /// It or its backup is open in a tab, or its backup is a file that this design, the file itself or another file this design passes
+    /// values to links.
     OpenInTab,
     /// A link to it selects a configuration.
     Configuration,

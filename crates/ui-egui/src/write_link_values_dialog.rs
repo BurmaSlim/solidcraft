@@ -26,7 +26,6 @@ const SAID: &[&str] = &[
     "named_otherwise",
     "newer",
     "signed",
-    "links_files",
     "open_in_tab",
     "configuration",
     "conflict",
@@ -152,11 +151,15 @@ fn preview(app: &SolveApp, form: &mut Form, request: Value, why: Option<&'static
     let (tx, done) = std::sync::mpsc::channel();
     let (watched, asked, caller) = (progress.clone(), request.clone(), LinkValuesCaller::current());
     #[cfg(test)]
-    let (gate, panics) = (tests::GATE.take(), tests::PANICS.take());
+    let (gate, panics, deep) = (tests::GATE.take(), tests::PANICS.take(), tests::DEEP.take());
     let work = move || {
         #[cfg(test)]
         if gate.is_some_and(|gate| gate.recv().is_err()) {
             return;
+        }
+        #[cfg(test)]
+        if deep {
+            std::hint::black_box(tests::deep(768));
         }
         #[cfg(test)]
         if let Some(words) = panics {
@@ -170,7 +173,8 @@ fn preview(app: &SolveApp, form: &mut Form, request: Value, why: Option<&'static
     #[cfg(target_arch = "wasm32")]
     work();
     #[cfg(not(target_arch = "wasm32"))]
-    let started = std::thread::Builder::new().name("write-link-values".into()).spawn(work);
+    // A preview evaluates designs: the kernel's stack.
+    let started = solidcraft_kernel::kernel_thread("write-link-values").spawn(work);
     #[cfg(test)]
     let started = if tests::NO_THREAD.take() { Err(std::io::Error::other("no threads left")) } else { started };
     #[cfg(not(target_arch = "wasm32"))]

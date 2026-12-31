@@ -378,6 +378,7 @@ pub(crate) fn link_paths(doc: &Document) -> impl Iterator<Item = &str> {
 
 /// Each whole file a link path ([`link_paths`]) of `doc`, a design saved at `from`, names, once, in
 /// the order first named.
+#[cfg(test)]
 pub(crate) fn linked_files(doc: &Document, from: Option<&str>) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     link_paths(doc).map(|path| absolute(&resolve(from, path))).filter(|file| seen.insert(file.clone())).collect()

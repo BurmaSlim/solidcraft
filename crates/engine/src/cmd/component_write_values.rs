@@ -19,7 +19,7 @@ use solidcraft_doc::link_values::{BodiesReason, FileSeen, ValueState, compare_va
 use solidcraft_doc::{DesignLink, Document, FeatureKind};
 use solidcraft_io::design_lock::{self, FileStamp};
 
-use super::super::design_link::{absolute, compared, link_paths, linked_files, real_file, resolve};
+use super::super::design_link::{absolute, compared, link_paths, real_file, resolve};
 use super::super::file;
 use super::parameters::{collect_kept, link_facts, settable, with_own_report, without_drive};
 use crate::params::bad;
@@ -65,12 +65,14 @@ pub(super) struct FileFacts {
     pub newer: bool,
     /// It carries signature records, valid or not.
     pub signed: bool,
-    /// It links files of its own.
-    pub links: bool,
     /// It or its backup is open in a tab, or is this design's own file.
     pub in_tab: bool,
-    /// Its backup is a file this design links, or one its drawings show.
-    pub backup_linked: bool,
+    /// The real path of its backup, which its save replaces; `None`: a name that is refused.
+    pub backup: Option<String>,
+    /// The files its own links and its drawings' sources lead to, each as it names them.
+    pub names: BTreeSet<String>,
+    /// Who names its backup among the designs read here ([`name_backups`]), in the words said: "this design links".
+    pub backup_named: Option<String>,
     pub chosen: bool,
     /// Its own values, as a link records them (`Document::own_parameter_values`).
     pub own: BTreeMap<String, String>,
@@ -148,15 +150,12 @@ fn reasons_before_preparing(f: &FileFacts) -> Vec<Reason> {
     if f.signed {
         r.push((WriteReason::Signed, "signed design: not written yet".into()));
     }
-    if f.links {
-        r.push((WriteReason::LinksFiles, "links other files: not written yet".into()));
-    }
     if f.in_tab {
         r.push((WriteReason::OpenInTab, "open in a tab: write from there, or close it".into()));
-    } else if f.backup_linked {
+    } else if let Some(who) = &f.backup_named {
         let backup = solidcraft_io::backup_path(Path::new(&f.path));
         let name = backup.file_name().unwrap_or_default().to_string_lossy();
-        r.push((WriteReason::OpenInTab, format!("its backup `{name}` is a file this design links")));
+        r.push((WriteReason::OpenInTab, format!("its backup `{name}` is a file {who}")));
     }
     if let Some(why) = first(&|p| p.configuration.then(|| format!("{} selects a configuration", p.name))) {
         r.push((WriteReason::Configuration, why));
@@ -484,27 +483,38 @@ fn gather(s: &Session, request: &Request, tabs: &[String]) -> (Vec<FileFacts>, B
     let linked = link_paths(&s.doc).take_while(going).filter_map(|path| linked_file(own_path, path)).collect();
     // A file is written when a link passes it values; every link to it is then one of its placements.
     by_file.retain(|_, placements| placements.iter().any(|p| s.doc.link_passes_values(p.component)));
-    let facts = |(file, placements): (&Named, &Vec<Placement>)| file_facts(s, request, [&open, &linked], file, placements);
-    let mut read: Vec<_> = by_file.iter().take_while(going).map(facts).collect();
+    let facts = |(file, placements): (&Named, &Vec<Placement>)| file_facts(s, request, &open, file, placements);
+    let (mut facts, reads): (Vec<_>, Vec<_>) = by_file.iter().take_while(going).map(facts).unzip();
+    name_backups(&linked, &mut facts);
     let mut saves = BTreeMap::new();
-    for (f, read) in read.iter_mut().filter(|(f, _)| needs_preparing(f)).take_while(going) {
+    for (f, read) in facts.iter_mut().zip(&reads).filter(|(f, _)| needs_preparing(f)).take_while(going) {
         let Some(read) = read else { continue };
         let (prepared, save) = prepare_file(read, &changes(f), &builds(f), s.validation());
         f.prepared = Some(prepared);
         saves.extend(save.map(|save| (f.path.clone(), save)));
     }
-    (read.into_iter().map(|(f, _)| f).collect(), saves)
+    (facts, saves)
 }
 
-/// The facts of one file, from one read of it, and that read (its stamp taken just before). `open`: the files of the tabs and this design's;
-/// `linked`: those of all its links and its drawings' sources.
-fn file_facts(
-    s: &Session,
-    request: &Request,
-    [open, linked]: [&BTreeSet<String>; 2],
-    file: &Named,
-    placements: &[Placement],
-) -> (FileFacts, Option<Read>) {
+/// Who names each file's backup, which its save replaces, among every design read here: this design (`design`: the files its links and
+/// its drawings' sources lead to), the file itself, then the other files in path order, whatever their rows; each name as the design
+/// that holds it makes it whole. Names are compared, so a file reached under another name (a link to it, another spelling) is not found,
+/// and a font file a sketch text reads is not asked. A design further down is read only by a rebuild, and is not asked.
+fn name_backups(design: &BTreeSet<String>, facts: &mut [FileFacts]) {
+    let names: Vec<(String, BTreeSet<String>)> = facts.iter().map(|f| (f.path.clone(), f.names.clone())).collect();
+    for f in facts.iter_mut() {
+        let Some(backup) = &f.backup else { continue };
+        let by = |(path, _): &&(String, BTreeSet<String>)| match path == &f.path {
+            true => "it links itself".to_string(),
+            false => format!("`{}` links", Path::new(path).file_name().unwrap_or_default().to_string_lossy()),
+        };
+        let other = names.iter().filter(|(_, names)| names.contains(backup)).min_by_key(|(path, _)| *path != f.path);
+        f.backup_named = design.contains(backup).then(|| "this design links".to_string()).or_else(|| other.as_ref().map(by));
+    }
+}
+
+/// The facts of one file, from one read of it, and that read (its stamp taken just before). `open`: the files of the tabs and this design's.
+fn file_facts(s: &Session, request: &Request, open: &BTreeSet<String>, file: &Named, placements: &[Placement]) -> (FileFacts, Option<Read>) {
     let path = match file {
         Named::File(path) | Named::Refused(path) => path.clone(),
     };
@@ -531,7 +541,11 @@ fn file_facts(
     // A write replaces the file and its backup.
     if matches!(file, Named::File(_)) {
         let backup = real(&solidcraft_io::backup_path(Path::new(&path)));
-        (f.in_tab, f.backup_linked) = (open.contains(&path) || open.contains(&backup), linked.contains(&backup));
+        f.in_tab = open.contains(&path) || open.contains(&backup);
+        f.backup = Some(backup);
+        // Its own links and its drawings' sources, as it names them.
+        let names = |doc: &Document| link_paths(doc).filter_map(|name| linked_file(Some(&path), name)).collect();
+        f.names = doc.as_ref().map(names).unwrap_or_default();
     }
     for p in placements {
         let as_read = p.link.file_sha256.as_ref().map(|_| bytes.is_some_and(|bytes| super::link_holds(p.link, bytes)));
@@ -551,7 +565,6 @@ fn file_facts(
     if let Some(doc) = &doc {
         f.newer = doc.newer_file.is_some() || doc.drawings.iter().any(|drawing| drawing.newer_file.is_some());
         f.signed = bytes.is_some_and(|bytes| signed(bytes));
-        f.links = !linked_files(doc, None).is_empty();
         f.own = doc.own_parameter_values();
         let driven = |name: &str| {
             let drives = |effect: &_| matches!(effect, solidcraft_doc::config::RuleEffect::DriveParameter { parameter, .. } if parameter == name);

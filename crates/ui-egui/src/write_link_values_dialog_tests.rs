@@ -16,6 +16,8 @@ thread_local! {
     pub(super) static NO_THREAD: Cell<bool> = const { Cell::new(false) };
     /// The next preview's preparation panics with these words, and answers as the engine answers a panic in it.
     pub(super) static PANICS: Cell<Option<String>> = const { Cell::new(None) };
+    /// The next preview first takes about 3 MiB of its thread's stack ([`deep`]).
+    pub(super) static DEEP: Cell<bool> = const { Cell::new(false) };
     /// What the next command that has run says is wrong.
     pub(super) static AFTER_COMMAND: Cell<Option<String>> = const { Cell::new(None) };
 }
@@ -840,4 +842,68 @@ fn rows_are_shown_as_the_command_gave_them() {
     let named = |name: &str| names(&[json!({"path": "/door.sc"}), json!({"path": "/a/door.sc"}), json!({"path": name})]);
     assert_eq!(named("/b/a/door.sc")[2], Path::new("b").join("a").join("door.sc").to_string_lossy(), "as many folders as it takes");
     assert_eq!(named("/c.sc"), ["/door.sc", "a/door.sc", "c.sc"].map(|p| p.replace('/', std::path::MAIN_SEPARATOR_STR)));
+}
+
+/// Stack used by recursion: 4 KiB a level.
+#[inline(never)]
+pub(super) fn deep(levels: usize) -> u8 {
+    let frame = std::hint::black_box([levels as u8; 4096]);
+    if levels == 0 { frame[0] } else { deep(levels - 1).wrapping_add(frame[levels % 4096]) }
+}
+
+/// A design with the user parameter `h` (`own`) and a component `Inner` linking `to`, passing it `h`, saved at `path`.
+fn linking(path: &Path, own: &str, to: &Path) {
+    let mut s = Session::default();
+    s.execute("parameters.add", &json!({"name": "h", "expression": own})).unwrap();
+    s.execute("component.insert_design", &json!({"path": to, "name": "Inner", "parameter_expressions": {"h": "h"}})).unwrap();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+}
+
+/// A file with links of its own is shown ready and written, the file below it untouched; one whose link inside can't follow (its file is
+/// gone) is left out, with that link's reason shown.
+#[test]
+fn a_file_with_links_of_its_own_is_written_and_one_whose_link_inside_cannot_follow_says_why() {
+    let mut h = Harness::new();
+    let [leaf, gone, mid, stuck] = ["leaf.sc", "gone.sc", "mid.sc", "stuck.sc"].map(|f| h.dir.join(f));
+    save_part(&leaf);
+    save_part(&gone);
+    linking(&mid, "6 mm", &leaf);
+    linking(&stuck, "6 mm", &gone);
+    h.app.run("parameters.add", json!({"name": "value", "expression": "9 mm"})).unwrap();
+    for (path, name) in [(&mid, "Mid"), (&stuck, "Stuck")] {
+        h.app.session.execute("component.insert_design", &json!({"path": path, "name": name, "parameter_expressions": {"h": "value"}})).unwrap();
+    }
+    h.app.run("file.save", json!({"path": h.dir.join("master.sc")})).unwrap();
+    // Insert Design refuses a design whose link inside can't follow: the file below goes afterwards.
+    std::fs::remove_file(&gone).unwrap();
+    h.frames(2);
+    let below = std::fs::read(&leaf).unwrap();
+    opened(&mut h);
+    assert_eq!(states(&h), ["ready", "left_out"]);
+    let detail = form(&h).files()[1]["detail"].as_str().unwrap().to_owned();
+    assert!(detail.starts_with("Inner keeps its bodies:") && detail.contains("gone.sc"), "{detail}");
+    assert!(!h.widgets(&detail).is_empty(), "the link's reason is shown");
+    press(&mut h, WRITE);
+    h.frames(2);
+    assert_eq!((states(&h), std::fs::read(&leaf).unwrap()), (vec!["saved".to_owned(), "left_out".to_owned()], below));
+}
+
+/// The preview's thread has the kernel's stack: a preview that first takes about 3 MiB of it ends, where a thread with 2 MiB would abort.
+/// In a process of its own, with 2 MiB for every thread that asks for no size of its own.
+#[test]
+fn a_preview_runs_on_the_kernels_stack() {
+    const ALONE: &str = "SOLIDCRAFT_WRITE_VALUES_STACK";
+    if std::env::var_os(ALONE).is_none() {
+        let name = std::format!("{}::a_preview_runs_on_the_kernels_stack", module_path!());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let child = child.args(["--exact", name.split_once("::").unwrap().1, "--nocapture"]).env(ALONE, "1").env("RUST_MIN_STACK", "2097152");
+        let out = child.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let (mut h, _) = window(["door.sc"]);
+    DEEP.set(true);
+    opened(&mut h);
+    assert_eq!(states(&h), ["ready"]);
 }

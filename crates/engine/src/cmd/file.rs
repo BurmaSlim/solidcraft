@@ -4030,7 +4030,9 @@ fn save_checks(s: &mut Session, path: &str, overwrite: bool) -> Result<(Option<S
 }
 
 /// The design in `bytes`, read from `path` after `disk` was stamped, opened as `doc.open` opens it: the document and the model both from
-/// these bytes (`cached`), or rebuilt from its features. For a design with no links of its own and no signature.
+/// these bytes (the model when `cached`, otherwise rebuilt from its features), and the bodies of its links that the file was saved without
+/// read back from their files as they are now, under this thread's folders and servers. Its links are read again only when a value edit
+/// drives them. For a design with no signature.
 pub(crate) fn opened_from_bytes(
     path: &str,
     bytes: &[u8],
@@ -4043,6 +4045,11 @@ pub(crate) fn opened_from_bytes(
         doc.name = stem;
     }
     super::component_link::resolve_design_links(&mut doc, Some(path));
+    // What could not be read back is said by its feature, which then fails.
+    let all = super::component_link::LinkedRead::All;
+    for warning in super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, all) {
+        log::warn!("{path}: {warning}");
+    }
     let mut s = Session::opened_validating(doc, model.as_ref().filter(|_| cached), validation).located_with(Some(path), None);
     s.disk = disk;
     Ok(s)
