@@ -2176,7 +2176,7 @@ fn unit_spelling(unit: &str) -> &str {
 }
 
 /// Length unit of the document in mm (bare numbers of unit-less parameters next to lengths).
-fn doc_len(units: &str) -> f64 {
+pub(crate) fn doc_len(units: &str) -> f64 {
     match expr::unit_info(units) {
         Some((Kind::Length, s)) => s,
         _ => 1.0,

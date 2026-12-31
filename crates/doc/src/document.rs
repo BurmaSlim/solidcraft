@@ -8701,6 +8701,14 @@ pub struct DesignLink {
     /// bodies, saying why) even when the file is gone or has changed since.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parameter_units: std::collections::BTreeMap<String, String>,
+    /// The linked design's own number user parameters, by name, each as text in its own unit (`5 mm`, `30 deg`), from the bytes
+    /// [`Self::parameter_source_sha256`] names: the values the file opens with on its own ([`Self::record_read`]). Absent: not known (a
+    /// link made before they were kept). An entry that is not text is kept as it is and compared as unknown (#23394).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_source_values: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// The digest of the bytes [`Self::parameter_source_values`] came from; another than [`Self::file_sha256`]: not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_source_sha256: Option<String>,
     /// The importer that read the source, when it is an importer (a plugin's or another built-in
     /// reader) and not Insert Design's own reader or the STEP reader `step_names` marks. Update
     /// Links asks the same importer to read the file again. Absent for designs and STEP sources.

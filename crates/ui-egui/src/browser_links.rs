@@ -8,6 +8,7 @@ use egui::Color32;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::DesignLink;
+use solidcraft_engine::doc::link_values::{self, BodiesReason, FileSeen, LinkFacts, LinkValues, Outcome};
 use solidcraft_theme::{Tokens, contrast_ratio};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -66,6 +67,8 @@ pub(crate) struct LinkBadge {
     /// The message id of what is wrong or unknown about the file.
     pub(crate) note: Option<&'static str>,
     pub(crate) file: String,
+    /// The file was read and is the one this design last read (`changed: false`), for #23394.
+    pub(crate) current: bool,
 }
 
 impl LinkBadge {
@@ -80,6 +83,49 @@ impl LinkBadge {
     /// The badge on the component icon at the start of its row.
     pub(crate) fn icon_badge(&self) -> IconBadge<'static> {
         self.state.badge()
+    }
+
+    /// What the badge knows of the file, for the decision on the link's values (#23394).
+    pub(crate) fn seen(&self) -> FileSeen {
+        match self.state {
+            LinkState::Linked if self.current => FileSeen::Current,
+            LinkState::Changed => FileSeen::Changed,
+            LinkState::Missing => FileSeen::Missing,
+            LinkState::Linked | LinkState::Unchecked => FileSeen::Unchecked,
+        }
+    }
+}
+
+/// The one decision on a linked component's values (#23394), from what the design holds (`facts`, gathered
+/// when the Browser indexed it) and what the badge knows of the file. Nothing is read here.
+pub(crate) fn values(app: &SolveApp, component: u64, facts: Option<&LinkFacts>) -> Option<LinkValues> {
+    let link = app.session.doc.links.get(&component)?;
+    let mut facts = facts?.clone();
+    facts.file = app.tree.links.get(component).map_or(FileSeen::Unchecked, LinkBadge::seen);
+    Some(link_values::decide(link, app.session.doc.link_passes_values(component), &facts))
+}
+
+/// What the decision adds to the row's tooltip: each value that differs, that the values are not
+/// known yet (also for a file not compared), or why the bodies are out of date (else the badge's note).
+pub(crate) fn values_tooltip(app: &SolveApp, component: u64, values: &LinkValues) -> Option<String> {
+    match &values.outcome {
+        Outcome::Differs => {
+            let link = app.session.doc.links.get(&component)?;
+            let file = std::path::Path::new(&link.path).file_name().map_or_else(|| link.path.clone(), |f| f.to_string_lossy().into_owned());
+            let design = app.session.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem()).map(|s| s.to_string_lossy().into_owned());
+            let design = design.unwrap_or_else(|| tr!("ui.link_values_this_design").to_string());
+            let line = |d: &link_values::Difference| {
+                let args = [("name", d.name.as_str()), ("in_file", &d.in_file), ("file", &file), ("passed", &d.passed), ("design", &design)];
+                solidcraft_ui_text::format("ui.link_values_differ", &args)
+            };
+            Some(values.differs.iter().map(line).collect::<Vec<_>>().join("\n"))
+        }
+        Outcome::Unknown | Outcome::BodiesOutOfDate(BodiesReason::NotChecked) if !values.unknown.is_empty() => {
+            Some(tr!("ui.link_values_unknown").into())
+        }
+        Outcome::BodiesOutOfDate(BodiesReason::Expression(why)) => Some(format!("{}\n{why}", tr!("ui.link_values_not_taken"))),
+        Outcome::BodiesOutOfDate(BodiesReason::OtherValues | BodiesReason::NewMatch) => Some(tr!("ui.link_values_not_taken").to_string()),
+        _ => None,
     }
 }
 
@@ -186,5 +232,5 @@ pub(crate) fn badge_of(link: &Value) -> Option<(u64, LinkBadge)> {
         (None, _) if link.get("host").is_some() => (LinkState::Unchecked, Some("ui.link_not_checked_network")),
         (None, _) => (LinkState::Unchecked, Some("ui.link_not_checked")),
     };
-    Some((component, LinkBadge { state, note, file }))
+    Some((component, LinkBadge { state, note, file, current: link["changed"].as_bool() == Some(false) }))
 }

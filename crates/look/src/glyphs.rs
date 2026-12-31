@@ -59,7 +59,8 @@ pub fn paint_glyph(ui: &Ui, c: Caption, maximized: bool, at: egui::Pos2, s: Stro
     }
 }
 
-/// [`Glyphs::badge`]: the `lock`, `pin`, `link` or `free` status badge in `r`.
+/// [`Glyphs::badge`]: the `lock`, `pin`, `link`, `free` or `differ` status badge in `r`; another name
+/// draws nothing.
 pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
     let s = Stroke::new(1.3, c);
     match name {
@@ -92,6 +93,14 @@ pub fn badge(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
             let right = Rect::from_min_max(pos2(cx - 1.5, cy - 2.5), pos2(r.right() - 0.5, cy + 2.5));
             p.rect_stroke(left, 2.5, s, egui::StrokeKind::Middle);
             p.rect_stroke(right, 2.5, s, egui::StrokeKind::Middle);
+        }
+        // Not equal: a linked component whose file holds other values than its link passes (#23394).
+        "differ" => {
+            let (cy, cx) = (r.center().y, r.center().x);
+            let (l, rr) = (r.left() + 1.5, r.right() - 1.5);
+            p.line_segment([pos2(l, cy - 2.0), pos2(rr, cy - 2.0)], s);
+            p.line_segment([pos2(l, cy + 2.0), pos2(rr, cy + 2.0)], s);
+            p.line_segment([pos2(cx + 2.5, r.top() + 1.0), pos2(cx - 2.5, r.bottom() - 1.0)], s);
         }
         // Free: an arrow with a dashed tail, for a placement that can still move. Drawn pointing
         // right on a 24-unit grid, then turned to point up and right along the square's diagonal,

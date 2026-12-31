@@ -122,6 +122,7 @@ pub use cmd::feature_to_object_target;
 pub use cmd::find_command;
 pub use cmd::gusset_largest_sizes;
 pub use cmd::joinable_body;
+pub use cmd::link_facts;
 pub use cmd::marked_body;
 pub use cmd::motion::AutomaticExplode;
 pub use cmd::motion::shown_exploded_view;

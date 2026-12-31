@@ -1087,6 +1087,12 @@ pub enum LinkInfo {
         /// What to show about it. Left out with `state`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Whether the link keeps a record of its design's own values.
+        source_values: SourceValues,
+        /// The values its design's file holds otherwise than the link passes, by name; absent when
+        /// none is known to differ, and for a link that passes none, a STEP file or no file.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        differs: Vec<ValueDifference>,
     },
     /// The file is on a network location that is not allowed.
     Network {
@@ -1108,6 +1114,12 @@ pub enum LinkInfo {
         /// Always `not_allowed`.
         state: LinkState,
         reason: String,
+        /// Whether the link keeps a record of its design's own values.
+        source_values: SourceValues,
+        /// The values its design's file holds otherwise than the link passes, by name; absent when
+        /// none is known to differ, and for a link that passes none, a STEP file or no file.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        differs: Vec<ValueDifference>,
     },
     /// The path names a device.
     Device {
@@ -1127,7 +1139,32 @@ pub enum LinkInfo {
         /// Always `unreadable`.
         state: LinkState,
         reason: String,
+        /// Whether the link keeps a record of its design's own values.
+        source_values: SourceValues,
+        /// The values its design's file holds otherwise than the link passes, by name; absent when
+        /// none is known to differ, and for a link that passes none, a STEP file or no file.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        differs: Vec<ValueDifference>,
     },
+}
+
+/// Whether a link keeps a record of its design's own values: `unknown` for a link made before
+/// they were kept, until Update Links reads its file again.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceValues {
+    Known,
+    Unknown,
+}
+
+/// A value a link's design file holds otherwise than the link passes.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ValueDifference {
+    pub name: String,
+    /// As the file holds it, in the parameter's unit.
+    pub in_file: String,
+    /// As the link last passed it.
+    pub passed: String,
 }
 
 /// Move a component's history, subcomponents and their joints into a design file of its own and

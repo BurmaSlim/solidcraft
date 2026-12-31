@@ -355,6 +355,7 @@ pub use view_navigation::standard_view;
 mod component_link;
 pub(crate) use component_link::LinkedRead;
 pub(crate) use component_link::kept_changed;
+pub use component_link::link_facts;
 pub use component_link::resolve_design_links;
 pub(crate) use component_link::{drive_links, follow_command, forget_kept, mark_links_reconciled, reading_links_in, take_drive_report};
 pub use design_link::resolve as resolve_design_link_path;

@@ -871,6 +871,7 @@ fn a_link_passes_a_mass_a_volume_and_an_area_in_the_parameters_unit() {
     assert_eq!(link.parameters["load"], "1.5 kg");
     assert_eq!(link.parameters["fill"], "2000 mm³");
     assert_eq!(link.parameters["patch"], "150 mm²");
+    assert_eq!(values_of(&s).differs.iter().map(|d| d.in_file.as_str()).collect::<Vec<_>>(), ["5000 mm³", "2 kg", "300 mm²"], "all three differ");
     // A length does not set a mass.
     let refused = fails(&mut s, "component.link_parameters", json!({"component": "Part", "set": {"load": "12 mm"}}));
     assert!(refused.contains("mass"), "{refused}");
@@ -2140,4 +2141,166 @@ fn fresh_process_insert() {
         Err(e) => json!({"error": e.to_string()}),
     };
     println!("INSERT {outcome}");
+}
+
+// #23394: a link remembers its design's own values, read with its digest.
+
+fn first_link(s: &Session) -> (u64, solidcraft_doc::DesignLink) {
+    s.doc.links.iter().next().map(|(c, l)| (*c, l.clone())).unwrap()
+}
+fn values_of(s: &Session) -> solidcraft_doc::link_values::LinkValues {
+    let (comp, link) = first_link(s);
+    solidcraft_doc::link_values::decide(
+        &link,
+        s.doc.link_passes_values(comp),
+        &crate::link_facts(s, &link, solidcraft_doc::link_values::FileSeen::Current),
+    )
+}
+
+/// A link given plain values (`component.set_link_parameters`, no expression) passes them, and differs from its file as one that
+/// works them out does. A generator's link (its component carries `org.solidcraft.generator`) passes none: its numbers are an ordering
+/// code's, and it gets no mark.
+#[test]
+fn plain_values_pass_and_a_generators_numbers_do_not() {
+    let dir = folder("plain-values");
+    let part = dir.join("plate.sc");
+    save_plate(&part);
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Plate"}));
+    run(&mut s, "component.set_link_parameters", json!({"component": "Plate", "parameters": {"h": "9 mm"}}));
+    let (comp, link) = first_link(&s);
+    assert!(link.parameter_expressions.is_empty() && s.doc.link_passes_values(comp), "{link:?}");
+    let differs = |s: &Session| values_of(s).differs.into_iter().map(|d| (d.in_file, d.passed)).collect::<Vec<_>>();
+    assert_eq!(differs(&s), [("5 mm".to_string(), "9 mm".to_string())]);
+    run(&mut s, "component.metadata.set", json!({"component": comp, "values": {"org.solidcraft.generator": {"id": "rail"}}}));
+    assert!(!s.doc.link_passes_values(comp));
+    assert_eq!((values_of(&s).outcome, differs(&s)), (solidcraft_doc::link_values::Outcome::NotAffected, vec![]));
+    assert!(run(&mut s, "component.links", json!({}))["links"][0].get("differs").is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Insert with passed values records the file's own; the link differs and `component.links` lists
+/// it, from the same decision. A value edit changes what is passed and not the record.
+#[test]
+fn insert_records_the_files_own_values_and_a_value_edit_leaves_them() {
+    let dir = folder("source-values");
+    let part = dir.join("plate.sc");
+    save_plate(&part);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "12 mm"}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Plate", "parameter_expressions": {"h": "lift"}}));
+    let recorded = || json!({"h": "5 mm"});
+    assert_eq!(json!(first_link(&s).1.parameter_source_values), recorded());
+    assert_eq!(values_of(&s).outcome, solidcraft_doc::link_values::Outcome::Differs);
+    let listed = run(&mut s, "component.links", json!({}));
+    assert_eq!(listed["links"][0]["source_values"], "known", "{listed}");
+    assert_eq!(listed["links"][0]["differs"], json!([{"name": "h", "in_file": "5 mm", "passed": "12 mm"}]), "{listed}");
+    run(&mut s, "parameters.change", json!({"name": "lift", "expression": "5 mm"}));
+    assert_eq!(first_link(&s).1.parameters["h"], "5 mm");
+    assert_eq!(json!(first_link(&s).1.parameter_source_values), recorded(), "a drive reads the same bytes");
+    assert_eq!(values_of(&s).outcome, solidcraft_doc::link_values::Outcome::Same);
+    assert!(run(&mut s, "component.links", json!({}))["links"][0].get("differs").is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The file is saved outside: the record stays and the bodies are out of date (no mark) until Update Links records the
+/// new file's values. A design saved before this part (no record, the digest right) is unknown until Update Links, which leaves the file as it is.
+#[test]
+fn update_links_records_a_changed_file_and_an_older_links_values() {
+    use solidcraft_doc::link_values::{BodiesReason, FileSeen, Outcome};
+    let dir = folder("source-values-update");
+    let part = dir.join("plate.sc");
+    save_plate(&part);
+    let mut s = driven_assembly(&part);
+    run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Plain"})); // It passes none: Update Links reads it ahead.
+    let mut outside = Session::default();
+    run(&mut outside, "doc.open", json!({"path": part}));
+    run(&mut outside, "parameters.change", json!({"name": "h", "expression": "8 mm"}));
+    run(&mut outside, "file.save", json!({"path": part}));
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], true);
+    let (component, link) = first_link(&s);
+    assert_eq!(json!(link.parameter_source_values), json!({"h": "5 mm"}), "unchanged before Update Links");
+    let seen = solidcraft_doc::link_values::decide(&link, s.doc.link_passes_values(component), &crate::link_facts(&s, &link, FileSeen::Changed));
+    assert_eq!(seen.outcome, Outcome::BodiesOutOfDate(BodiesReason::FileChanged));
+    run(&mut s, "component.update_links", json!({}));
+    assert!(s.doc.links.values().all(|l| json!(l.parameter_source_values) == json!({"h": "8 mm"})), "{:?}", s.doc.links);
+    // Older: the key is gone, the digest is right.
+    let (component, _) = first_link(&s);
+    s.doc_mut().links.get_mut(&component).unwrap().parameter_source_values = None;
+    let bytes = std::fs::read(&part).unwrap();
+    let listed = run(&mut s, "component.links", json!({}));
+    assert!(listed["links"][0]["source_values"] == "unknown" && listed["links"][0].get("differs").is_none(), "{listed}");
+    assert_eq!(values_of(&s).outcome, Outcome::Unknown);
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(json!(first_link(&s).1.parameter_source_values), json!({"h": "8 mm"}));
+    assert_eq!(std::fs::read(&part).unwrap(), bytes);
+    // A record from another version of the file or missing a value, from other bytes (as an older build keeps it), is unknown; a read mends it.
+    for record in [json!({"h": "5 mm"}), json!({}), json!({"h": "8 mm"})] {
+        let kept = s.doc_mut().links.get_mut(&component).unwrap();
+        (kept.parameter_source_values, kept.parameter_source_sha256) = (serde_json::from_value(record).unwrap(), Some("older".into()));
+        let listed = &run(&mut s, "component.links", json!({}))["links"][0];
+        assert!(listed["changed"] == false && listed["source_values"] == "unknown" && listed.get("differs").is_none(), "{listed}");
+        run(&mut s, "component.update_links", json!({}));
+        let (_, link) = first_link(&s);
+        assert_eq!((json!(link.parameter_source_values), &link.parameter_source_sha256), (json!({"h": "8 mm"}), &link.file_sha256));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A text parameter beside the number ones is left out without an error; an entry a reader does
+/// not know is kept and compares as unknown; the record survives save and open in both formats.
+#[test]
+fn the_record_leaves_text_out_keeps_what_it_does_not_know_and_survives_reopening() {
+    let dir = folder("source-values-reopen");
+    let part = dir.join("plate.sc");
+    let mut plate = Session::default();
+    run(&mut plate, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+    run(&mut plate, "parameters.add", json!({"name": "label", "expression": "Door", "unit": "text"}));
+    run(&mut plate, "solid.box", json!({"length": 10, "width": 20, "height": "h"}));
+    run(&mut plate, "file.save", json!({"path": part}));
+    let mut s = driven_assembly(&part);
+    run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift"}}));
+    let (component, _) = first_link(&s);
+    assert_eq!(json!(first_link(&s).1.parameter_source_values), json!({"h": "5 mm"}));
+    s.doc_mut().links.get_mut(&component).unwrap().parameter_source_values.as_mut().unwrap().insert("later".into(), json!({"text": "x"}));
+    for name in ["master.sc", "master.json"] {
+        run(&mut s, "file.save", json!({"path": dir.join(name)}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": dir.join(name)}));
+        assert_eq!(json!(first_link(&opened).1.parameter_source_values), json!({"h": "5 mm", "later": {"text": "x"}}), "{name}");
+        assert_eq!(values_of(&opened).differs.len(), 1, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A passed value that changed and an expression that no longer works out are both
+/// looked at, so the expression's reason is found in either order of the names.
+#[test]
+fn an_expression_that_no_longer_works_out_is_found_whatever_the_names_order() {
+    let dir = folder("source-values-reasons");
+    let part = dir.join("plate.sc");
+    let mut plate = Session::default();
+    run(&mut plate, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+    run(&mut plate, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+    run(&mut plate, "solid.box", json!({"length": 10, "width": "w", "height": "h"}));
+    run(&mut plate, "file.save", json!({"path": part}));
+    let mut s = driven_assembly(&part);
+    run(&mut s, "component.link_parameters", json!({"component": "Plate", "set": {"h": "lift", "w": "lift"}}));
+    let (component, _) = first_link(&s);
+    for (changed, broken) in [("h", "w"), ("w", "h")] {
+        let link = s.doc_mut().links.get_mut(&component).unwrap();
+        link.parameter_expressions = [(changed.into(), "lift".into()), (broken.into(), "gone".into())].into();
+        link.parameters.insert(changed.into(), "9 mm".into());
+        let facts = crate::link_facts(&s, &first_link(&s).1, solidcraft_doc::link_values::FileSeen::Current);
+        assert!(facts.passes_other_values.as_ref().is_err_and(|why| why.contains("gone")), "{changed}/{broken}: {facts:?}");
+    }
+    // By name: a length here that becomes a plain number no longer matches, as the drive says (#23394).
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "12 mm"}));
+    run(&mut s, "component.insert_design", json!({"path": part, "name": "Plate", "by_name": true}));
+    assert_eq!(values_of(&s).outcome, solidcraft_doc::link_values::Outcome::Differs);
+    run(&mut s, "parameters.change", json!({"name": "h", "expression": "12", "unit": ""}));
+    assert_ne!(values_of(&s).outcome, solidcraft_doc::link_values::Outcome::Differs, "{:?}", first_link(&s).1);
+    let _ = std::fs::remove_dir_all(dir);
 }

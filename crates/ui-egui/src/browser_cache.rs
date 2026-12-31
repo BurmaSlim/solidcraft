@@ -21,6 +21,8 @@ pub(super) struct Node {
     pub grounded: bool,
     /// Its link passes values to its design (`component.link_parameters`).
     pub driven: bool,
+    /// What the design itself says of its link's bodies (#23394), gathered when indexed; the file's state is added when drawn.
+    pub link_facts: Option<solidcraft_engine::doc::link_values::LinkFacts>,
     /// A linked design placed it: it stays where that design has it.
     pub kept: bool,
     pub first: bool,
@@ -413,6 +415,10 @@ impl Cache {
                 tooltip,
                 grounded: occurrence.grounded,
                 driven: passed.is_some(),
+                link_facts: doc
+                    .links
+                    .get(&component)
+                    .map(|link| solidcraft_engine::link_facts(&app.session, link, solidcraft_engine::doc::link_values::FileSeen::Unchecked)),
                 kept: keeper.is_some(),
                 first,
                 children,

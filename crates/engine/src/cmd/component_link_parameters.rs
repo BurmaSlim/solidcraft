@@ -289,7 +289,7 @@ impl Drop for Nested {
 
 /// The design in `bytes` (the file at `file`), and with `geometry` the geometry it was saved
 /// with (left unread otherwise).
-fn read_document(file: &Path, bytes: &[u8], geometry: bool) -> Result<(solidcraft_doc::Document, Option<solidcraft_doc::SavedModel>)> {
+pub(super) fn read_document(file: &Path, bytes: &[u8], geometry: bool) -> Result<(solidcraft_doc::Document, Option<solidcraft_doc::SavedModel>)> {
     let shown = file.display().to_string();
     let fail = |e: solidcraft_io::IoError| EngineError::Other(format!("{shown}: {e}"));
     if solidcraft_io::is_design_container(bytes) {
@@ -607,6 +607,34 @@ fn new_match(s: &Session, comp: u64, link: &DesignLink, host: &Host) -> bool {
         })
 }
 
+/// The facts the open design itself gives about whether `link`'s bodies are the ones its values
+/// make (#23394), beside what is known of its `file`: whether its expressions give other values now,
+/// and a by-name match it doesn't pass yet among the parameters it recorded. Reads no file.
+pub fn link_facts(s: &Session, link: &DesignLink, file: solidcraft_doc::link_values::FileSeen) -> solidcraft_doc::link_values::LinkFacts {
+    let host = Host::of(s);
+    let new_match = link.parameters_by_name
+        && link.parameter_units.iter().any(|(name, unit)| {
+            host.user.contains(name)
+                && !link.parameter_expressions.contains_key(name)
+                && !link.parameters_kept.contains(name)
+                && !link.parameters.contains_key(name)
+                && host.named(name, Kind::from_unit(unit), unit).is_ok()
+        });
+    // Every passed value is looked at, so an expression that no longer works out is found whatever the names' order.
+    let one = |name: &String| DesignLink {
+        parameters: link.parameters.iter().filter(|(n, _)| *n == name).map(|(n, v)| (n.clone(), v.clone())).collect(),
+        parameter_expressions: link.parameter_expressions.iter().filter(|(n, _)| *n == name).map(|(n, e)| (n.clone(), e.clone())).collect(),
+        ..link.clone()
+    };
+    let error = link.parameters.keys().find_map(|name| values_changed(&host, &one(name)).err());
+    let passes_other_values = match error {
+        Some(why) => Err(why),
+        None if drives(link) => values_changed(&host, link),
+        None => Ok(false),
+    };
+    solidcraft_doc::link_values::LinkFacts { file, passes_other_values, new_match }
+}
+
 fn component_name(s: &Session, comp: u64) -> String {
     s.doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone())
 }
@@ -629,7 +657,13 @@ fn values_changed(host: &Host, link: &DesignLink) -> std::result::Result<bool, S
             // this design changes it.
             None => continue,
         };
-        match host.value(e, kind, unit) {
+        // By name, as the drive takes it: one of this design's user parameters, of the same kind (#23394).
+        let now = match explicit {
+            Some(_) => host.value(e, kind, unit),
+            None if host.user.contains(name) => host.named(name, kind, unit),
+            None => return Ok(true),
+        };
+        match now {
             Ok(text) if text == *before => {}
             Ok(_) => return Ok(true),
             Err(why) if explicit.is_some() => return Err(format!("`{name}` = `{e}`: {why}")),
@@ -1033,6 +1067,9 @@ pub(super) fn link_parameters(s: &mut Session, p: &Value) -> Result<Value> {
         kept.parameters_kept = next.parameters_kept;
         kept.parameters = applied;
         kept.parameter_units = units;
+        // The bytes these bodies came from: a link made before links kept them (none recorded)
+        // knows from now on when its file changes, so no later edit takes in a change unasked.
+        *kept = super::took_read(kept, &file, &bytes);
     }
     let updated = super::update_links(s, &json!({"component": comp})).map_err(|e| bad(cmd, format!("{cname}: {e}")))?;
     let mut warnings = linked.1.warnings.clone();

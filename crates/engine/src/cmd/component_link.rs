@@ -33,7 +33,8 @@ use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, DesignParametersParams, DesignParametersResult, ExtractParams,
     ExtractResult, InsertDesignParams, InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult,
     LinkParametersParams, LinkParametersResult, LinkSource, LinksParams, LinksResult, MovedOccurrence, RelinkParams, RelinkResult, RemovedMotionLink,
-    ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
+    ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult, SourceValues, UpdateLinksParams,
+    UpdateLinksResult, ValueDifference,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -60,6 +61,7 @@ pub(super) mod robot_links;
 
 #[path = "component_link_parameters.rs"]
 mod parameters;
+pub use parameters::link_facts;
 pub(crate) use parameters::{drive_links, follow_command, forget_kept, mark_links_reconciled, reading_links_in, take_drive_report};
 
 #[cfg(test)]
@@ -2324,6 +2326,50 @@ fn remember_read_parts(
     link_reads_cache::store(&key, &entry);
 }
 
+/// `link` with a read of its file recorded: the digest a link keeps of `bytes` and, in the same step, the values
+/// the design read from them holds of its own (#23394). Every read a link records comes here.
+pub(super) fn took_read(link: &DesignLink, file: &Path, bytes: &[u8]) -> DesignLink {
+    let own = if link.is_design() { parameters::read_document(file, bytes, false).ok().map(|(doc, _)| doc) } else { None };
+    let mut read = link.clone();
+    read.record_read(FileDigests::of(bytes, link.importer.is_some()).current().to_string(), own.as_ref());
+    read
+}
+
+/// The link of `comp` keeps what a read of its file gave ([`took_read`]): the digest, so opening this design again knows whether the file
+/// changed while it was closed (#9739), and the file's own values (#23394). Every read mends a record that is absent, incomplete or from
+/// another version of the file; a read whose bodies were not taken in does not come here.
+fn keep_read(s: &mut Session, comp: u64, link: &DesignLink, file: &Path, bytes: &[u8]) {
+    let record = |l: &DesignLink| (l.file_sha256.clone(), l.parameter_source_values.clone(), l.parameter_source_sha256.clone());
+    let read = took_read(link, file, bytes);
+    if record(&read) != record(link)
+        && let Some(kept) = s.doc_mut().links.get_mut(&comp)
+    {
+        (kept.file_sha256, kept.parameter_source_values, kept.parameter_source_sha256) = record(&read);
+    }
+}
+
+/// [`keep_read`], unless the read took in a design with a failing feature (`allow_failing_features`): then the
+/// link keeps no digest, so the next update reads the file again. The design's own values it holds then go
+/// unused, as they are read only beside the digest of the same bytes.
+fn keep_read_unless_failing(s: &mut Session, comp: u64, link: &DesignLink, file: &Path, bytes: &[u8], failing: bool) {
+    if !failing {
+        keep_read(s, comp, link, file, bytes);
+    } else if s.doc.links.get(&comp).is_some_and(|kept| kept.file_sha256.is_some())
+        && let Some(kept) = s.doc_mut().links.get_mut(&comp)
+    {
+        kept.file_sha256 = None;
+    }
+}
+
+/// The link of `comp` names its design's bodies as the read gave them.
+fn keep_names(s: &mut Session, comp: u64, body_names: Vec<String>) {
+    if s.doc.links.get(&comp).is_some_and(|kept| kept.source_names != body_names)
+        && let Some(kept) = s.doc_mut().links.get_mut(&comp)
+    {
+        kept.source_names = body_names;
+    }
+}
+
 /// Keeps what Update Links needs of a design's images with the read just remembered.
 fn remember_images(
     file: &Path,
@@ -2679,15 +2725,14 @@ struct LinkedDesignCache(Vec<LinkedDesignEntry>);
 
 /// The solid bodies of the design at `file`, in `configuration`, evaluated under `s.validation()`,
 /// as an Import feature, with the design's structure when `structure` asks for it
-/// ([`session_bodies`]) and the digest of the bytes read, which the link keeps
-/// ([`DesignLink::file_sha256`], #9739).
+/// ([`session_bodies`]) and the bytes read, which the link records ([`took_read`]).
 fn linked_bodies_read(
     s: &Session,
     file: &Path,
     configuration: Option<SelectedConfiguration>,
     structure: bool,
     joints: bool,
-) -> Result<(Linked, tree::SourceTree, String)> {
+) -> Result<(Linked, tree::SourceTree, Vec<u8>)> {
     if is_cancelled() {
         return Err(EngineError::Other("cancelled".into()));
     }
@@ -2702,7 +2747,7 @@ fn linked_bodies_read(
             cache.0.iter().find(|(k, _, _)| k == key).map(|(_, linked, source)| (linked.clone(), source.clone()))
         })
     {
-        return Ok((linked, source, sha));
+        return Ok((linked, source, bytes));
     }
     let (linked, source, _images, _failing, reads_links) =
         design_bodies_reading(&Source::File(file.to_path_buf()), &bytes, configuration, validation, structure, joints, true)?;
@@ -2720,7 +2765,7 @@ fn linked_bodies_read(
             cache.0.push((key, linked.clone(), source.clone()));
         });
     }
-    Ok((linked, source, sha))
+    Ok((linked, source, bytes))
 }
 
 /// How a command's `structure` and `flexible` say a link keeps its design: `default` for what
@@ -2860,7 +2905,8 @@ fn file_digests(file: &Path, own: Option<&str>, any: bool, need_whole: bool) -> 
     Some(digests)
 }
 
-/// What a link made from the file at `file` now keeps as its digest, `None` when it can't be read.
+/// What a link made from the file at `file` now keeps as its digest, `None` when it can't be read (tests).
+#[cfg(test)]
 pub(super) fn file_sha256(file: &Path, own: Option<&str>, any: bool) -> Option<String> {
     file_digests(file, own, any, false).map(|d| d.current().to_string())
 }
@@ -5766,7 +5812,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A link that keeps the design's structure says so from the start, also while the design
     // has no components yet: it takes them up when the design gets some.
-    let link = DesignLink {
+    let mut link = DesignLink {
         path: link_path,
         feature: id,
         configuration: configuration.and_then(|c| c.row),
@@ -5774,7 +5820,6 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         inherited: Vec::new(),
         source_names,
         inherited_metadata: metadata,
-        file_sha256: Some(read),
         importer: record,
         canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
@@ -5783,6 +5828,10 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         parameter_units: units,
         ..drive
     };
+    match &source {
+        Source::File(file) => link = took_read(&link, file, &bytes),
+        Source::Session { .. } => link.record_read(read, None),
+    }
     let passed = parameters::listed(&link);
     s.doc_mut().links.insert(comp, link);
     s.refresh();
@@ -7086,9 +7135,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                 };
                 // A design with a failing feature leaves no digest: the next update reads the file
                 // again (and refuses it unless it allows failing features), whatever its bytes.
-                if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                    kept.file_sha256 = (!failing).then_some(read);
-                }
+                keep_read_unless_failing(s, comp, &link, &file, &bytes, failing);
                 let mut ctx = ApplyContext {
                     s,
                     link_warnings: &mut link_warnings,
@@ -7141,10 +7188,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                     continue;
                 }
                 let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
-                let (driven_bytes, sha256, bytes_hash) = match file_reads.get(&read_key) {
-                    Some(Ok((bytes, sha256, bytes_hash, _))) => {
-                        (parameters::drives(&link).then(|| bytes.clone()), sha256.current().to_string(), *bytes_hash)
-                    }
+                let (bytes, bytes_hash) = match file_reads.get(&read_key) {
+                    Some(Ok((bytes, _, bytes_hash, _))) => (bytes.clone(), *bytes_hash),
                     Some(Err(_)) if only_if_unchanged => continue,
                     Some(Err((e, cycle))) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: cycle.clone() });
@@ -7163,12 +7208,10 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                         return Err(bad(cmd, format!("{cname}: {error}")));
                     }
                 };
-                // A legacy whole-file digest is rewritten as the content fingerprint, even unchanged.
-                let same_bytes = link.file_sha256.as_deref() == Some(sha256.as_str()) && sha256.starts_with(CONTENT_DIGEST_PREFIX);
                 // A design whose link passes values is read with them. A linked STEP file takes
                 // no parameters, nor does a design whose link passes none: those take the source
                 // read ahead.
-                if let Some(bytes) = driven_bytes {
+                if parameters::drives(&link) {
                     let (linked, applied, units) = match parameters::link_bodies(s, &link, &file, &bytes, selected_configuration(&link), false) {
                         Ok(read) => read,
                         Err(EngineError::Other(e)) if only_if_unchanged && e == SETTLE_NESTED_CHANGED => continue,
@@ -7180,14 +7223,11 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                         }
                         Err(e) => return Err(bad(cmd, format!("{cname}: {e}"))),
                     };
-                    // Read with its values, a design with a failing feature (`allow_failing_features`)
-                    // says so in its notes, as a read of its own design does, and its file's digest
-                    // is not taken: the next update reads it again.
+                    // Read with failing features (`allow_failing_features`), the link keeps no digest, as
+                    // a read without values doesn't: the next update reads the file again.
                     let failing = allow_failing_features && notes_failing_feature(&linked.6);
+                    keep_read_unless_failing(s, comp, &link, &file, &bytes, failing);
                     if let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                        if failing || !same_bytes {
-                            kept.file_sha256 = (!failing).then_some(sha256);
-                        }
                         kept.parameters = applied;
                         kept.parameter_units = units;
                     }
@@ -7212,17 +7252,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                     continue;
                 }
                 if let Some((known, properties, metadata, body_names)) = native_cached[slot].take() {
-                    let update_source_names = s.doc.links.get(&comp).is_some_and(|kept| kept.source_names != body_names);
-                    if (!same_bytes || update_source_names)
-                        && let Some(kept) = s.doc_mut().links.get_mut(&comp)
-                    {
-                        if !same_bytes {
-                            kept.file_sha256 = Some(sha256);
-                        }
-                        if update_source_names {
-                            kept.source_names = body_names;
-                        }
-                    }
+                    // A legacy whole-file digest is rewritten as the content fingerprint, even unchanged.
+                    keep_read(s, comp, &link, &file, &bytes);
+                    keep_names(s, comp, body_names);
                     if let Some(images) = cached_images[slot].take().filter(|images| images.any_unattached(&s.doc, comp, &link)) {
                         image_queue.push((comp, images.on_faces.clone()));
                     }
@@ -7310,10 +7342,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                 // A design with a failing feature leaves no digest, as for an importer's: a save
                 // without linked bodies keeps the bodies in the file (the file would not give
                 // them back), and the next update reads the file again.
-                let rewrite = if eval.failing { link.file_sha256.is_some() } else { !same_bytes };
-                if rewrite && let Some(kept) = s.doc_mut().links.get_mut(&comp) {
-                    kept.file_sha256 = (!eval.failing).then_some(sha256);
-                }
+                keep_read_unless_failing(s, comp, &link, &file, &bytes, eval.failing);
                 let mut ctx = ApplyContext {
                     s,
                     link_warnings: &mut link_warnings,
@@ -9609,7 +9638,7 @@ fn take_design(
     let ((source_name, sf, faces, metadata, properties, meshes, repair_notes), source, read, applied, units) = if driven {
         let bytes = read_link(file, s.path.as_deref(), false).map_err(|e| bad(cmd, e.to_string()))?;
         let (linked, applied, units) = parameters::link_bodies(s, link, file, &bytes, configuration, false).map_err(|e| bad(cmd, e.to_string()))?;
-        (linked, tree::SourceTree::default(), FileDigests::of(&bytes, false).current().to_string(), applied, units)
+        (linked, tree::SourceTree::default(), bytes, applied, units)
     } else {
         let (linked, source, read) = linked_bodies_read(s, file, configuration, structure, joints)
             .map_err(|e| if is_cancelled() { EngineError::Other(format!("{cmd} cancelled")) } else { bad(cmd, e.to_string()) })?;
@@ -9731,21 +9760,18 @@ fn take_design(
     }
     warnings.extend(lost_body_overrides(&s.doc, link.feature, &removed, &other_bodies, &names_before, &link.inherited));
     remove_stale_body_properties(s.doc_mut(), link.feature, &removed, &other_bodies);
-    s.doc_mut().links.insert(
-        comp,
-        DesignLink {
-            path: file.to_string_lossy().into_owned(),
-            file_sha256: Some(read),
-            configuration: configuration.and_then(|c| c.row),
-            configuration_identity: configuration.and_then(|c| c.identity),
-            // A link that works its values out keeps those; any other keeps the values given.
-            parameters: if parameters::drives(link) { applied } else { parameters_map(configuration) },
-            inherited,
-            source_names: source_names.clone(),
-            parameter_units: units,
-            ..link.clone()
-        },
-    );
+    let taken = DesignLink {
+        path: file.to_string_lossy().into_owned(),
+        configuration: configuration.and_then(|c| c.row),
+        configuration_identity: configuration.and_then(|c| c.identity),
+        // A link that works its values out keeps those; any other keeps the values given.
+        parameters: if parameters::drives(link) { applied } else { parameters_map(configuration) },
+        inherited,
+        source_names: source_names.clone(),
+        parameter_units: units,
+        ..link.clone()
+    };
+    s.doc_mut().links.insert(comp, took_read(&taken, file, &read));
     if geometry_changed || faces_changed || s.model.result(link.feature).is_none_or(|r| r.error.is_some() || r.stale) {
         s.refresh();
     }
@@ -9993,6 +10019,8 @@ fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
             state: LinkState::NotAllowed,
             reason: format!("on the network location \\\\{host}, which is not allowed"),
             host,
+            source_values: SourceValues::Unknown,
+            differs: Vec::new(),
         },
         Some(solidcraft_io::vfs::Remote::Device) => LinkInfo::Device {
             component,
@@ -10004,6 +10032,8 @@ fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
             found: None,
             state: LinkState::Unreadable,
             reason: "names a device, not a file".into(),
+            source_values: SourceValues::Unknown,
+            differs: Vec::new(),
         },
         None => {
             let (found, why, _) = link_stat(&file, from);
@@ -10015,6 +10045,9 @@ fn nested_link(s: &Session, component: u64, keeper: u64) -> Result<LinkInfo> {
                 parameters: Default::default(),
                 parameters_by_name: false,
                 parameters_kept: Vec::new(),
+                // Nor is a record of its design's own values kept here.
+                source_values: SourceValues::Unknown,
+                differs: Vec::new(),
                 importer,
                 name,
                 path: kept,
@@ -10200,6 +10233,16 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
     let mut passed: std::collections::HashMap<u64, Passed> =
         s.doc.links.iter().map(|(c, l)| (*c, (parameters::listed(l), l.parameters_by_name, l.parameters_kept.iter().cloned().collect()))).collect();
     let mut passed = |c: u64| passed.remove(&c).unwrap_or_default();
+    // Each link's record of its file's own values and where they differ from what it passes:
+    // they don't depend on the file as it is now (#23394).
+    let mut values = std::collections::HashMap::new();
+    for (c, l) in &s.doc.links {
+        let decided = solidcraft_doc::link_values::decide(l, s.doc.link_passes_values(*c), &solidcraft_doc::link_values::LinkFacts::default());
+        let known = if decided.known { SourceValues::Known } else { SourceValues::Unknown };
+        let differs: Vec<_> = decided.differs.into_iter().map(|d| ValueDifference { name: d.name, in_file: d.in_file, passed: d.passed }).collect();
+        values.insert(*c, (known, differs));
+    }
+    let mut values = |c: u64| values.remove(&c).unwrap_or((SourceValues::Unknown, Vec::new()));
     let mut observations = Vec::new();
     let mut recorded_stamps: std::collections::BTreeMap<u64, Option<(std::time::SystemTime, u64)>> = std::collections::BTreeMap::new();
     // How the link keeps its design: whether it keeps the design's components, and which of its
@@ -10215,12 +10258,15 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
                 let (parameters, parameters_by_name, parameters_kept) = passed(c);
+                let (source_values, differs) = values(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
                     parameters,
                     parameters_by_name,
                     parameters_kept,
+                    source_values,
+                    differs,
                     importer: None,
                     name,
                     path: String::new(),
@@ -10237,12 +10283,15 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                 recorded_stamps.insert(c, None);
                 let (structure, flexible) = keeping(c);
                 let (parameters, parameters_by_name, parameters_kept) = passed(c);
+                let (source_values, differs) = values(c);
                 LinkInfo::Looked {
                     component: c,
                     configuration,
                     parameters,
                     parameters_by_name,
                     parameters_kept,
+                    source_values,
+                    differs,
                     importer,
                     name,
                     path,
@@ -10257,6 +10306,7 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
             }
             ListEntry::Network { c, name, configuration, importer, path, shown, host } => {
                 recorded_stamps.insert(c, None);
+                let (source_values, differs) = values(c);
                 LinkInfo::Network {
                     component: c,
                     configuration,
@@ -10268,10 +10318,13 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     state: LinkState::NotAllowed,
                     reason: format!("on the network location \\\\{host}, which is not allowed"),
                     host,
+                    source_values,
+                    differs,
                 }
             }
             ListEntry::Device { c, name, configuration, importer, path, shown } => {
                 recorded_stamps.insert(c, None);
+                let (source_values, differs) = values(c);
                 LinkInfo::Device {
                     component: c,
                     configuration,
@@ -10282,6 +10335,8 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     found: None,
                     state: LinkState::Unreadable,
                     reason: "names a device, not a file".into(),
+                    source_values,
+                    differs,
                 }
             }
             ListEntry::LookUp { c, name, configuration, importer, path, shown, abs, any, kept_sha256, is_left_out } => {
@@ -10324,6 +10379,7 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     None => (None, None),
                 };
                 let (parameters, parameters_by_name, parameters_kept) = passed(c);
+                let (source_values, differs) = values(c);
                 let (structure, flexible) = keeping(c);
                 LinkInfo::Looked {
                     component: c,
@@ -10331,6 +10387,8 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
                     parameters,
                     parameters_by_name,
                     parameters_kept,
+                    source_values,
+                    differs,
                     importer,
                     name,
                     path,

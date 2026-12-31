@@ -3332,10 +3332,55 @@ fn a_linked_components_row_shows_the_state_of_its_file() {
     let (_, device) = crate::browser_links::badge_of(&device).unwrap();
     assert_eq!((device.state, device.note), (LinkState::Unchecked, Some("ui.link_not_checked")));
     assert!(device.icon_badge().outlined, "an unchecked state says nothing, so it is only outlined");
+    let (_, unread) = crate::browser_links::badge_of(&json!({"component": 9, "file": "a.sc", "found": true, "changed": null})).unwrap();
+    assert_eq!((unread.state, unread.seen()), (LinkState::Linked, solidcraft_engine::doc::link_values::FileSeen::Unchecked));
 
     h.app.run("component.break_link", json!({"component": component})).unwrap();
     h.frames(2);
     assert!(h.app.tree.links.get(component).is_none(), "a design with no links shows no badge");
+}
+
+/// #23394, drawn: the "values differ" mark and its tooltip on a hovered row, for a differing link; none for a file
+/// seen changed, an equal link, an unknown one (the tooltip says so) or bodies not its values (it says why).
+#[test]
+fn a_linked_component_whose_file_holds_other_values_is_marked_from_what_the_design_holds() {
+    let mut h = Harness::new();
+    let part = h.dir.join("plate.sc");
+    let save = |h: &str| {
+        let mut plate = solidcraft_engine::Session::default();
+        plate.execute("parameters.add", &json!({"name": "h", "expression": h})).unwrap();
+        plate.execute("solid.box", &json!({"length": 10, "width": 20, "height": "h"})).unwrap();
+        plate.execute("file.save", &json!({"path": part})).unwrap();
+    };
+    save("5 mm");
+    h.app.run("parameters.add", json!({"name": "lift", "expression": "12 mm"})).unwrap();
+    h.app.run("component.insert_design", json!({"path": part, "name": "Plate", "parameter_expressions": {"h": "lift"}})).unwrap();
+    let (comp, occ) = (*h.app.session.doc.links.keys().next().unwrap(), h.app.session.doc.occurrences[0].id);
+    // Drawn, the badge's file state answered beside the window, then hovered.
+    let look = |h: &mut Harness, text: &str| {
+        h.app.synthetic.push(egui::Event::WindowFocused(true));
+        for _ in 0..400 {
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let row = handle_at(&format!("row:occurrence:{occ}")).unwrap();
+        h.step(&json!({"move": [row.x - 40.0, row.y]})).unwrap();
+        h.frames(60);
+        (handle_at(&format!("differ:occurrence:{occ}")).is_some(), h.widget(text).is_some())
+    };
+    assert_eq!(look(&mut h, "h: 5 mm in plate.sc, 12 mm from this design"), (true, true));
+    save("8 mm");
+    assert_eq!(look(&mut h, "h: 5 mm in plate.sc, 12 mm from this design"), (false, false), "seen changed");
+    h.app.run("component.update_links", json!({})).unwrap();
+    h.app.run("parameters.change", json!({"name": "lift", "expression": "0.8 cm"})).unwrap();
+    assert_eq!(look(&mut h, "h: 8 mm in plate.sc, 8 mm from this design"), (false, false), "equal");
+    h.app.session.doc_mut().links.get_mut(&comp).unwrap().parameter_source_values = None;
+    assert_eq!(look(&mut h, "The file's own values are not known yet. Update Links reads them."), (false, true));
+    h.app.session.doc_mut().links.get_mut(&comp).unwrap().file_sha256 = None; // Not compared: older designs.
+    assert_eq!(look(&mut h, "The file's own values are not known yet. Update Links reads them."), (false, true));
+    h.app.run("component.update_links", json!({})).unwrap();
+    h.app.session.doc_mut().links.get_mut(&comp).unwrap().parameters.insert("h".into(), "9 mm".into());
+    assert_eq!(look(&mut h, "Keeps its bodies: they were made with other values than this design passes now."), (false, true));
 }
 
 /// A KiCad board's link, which names no importer plugin, gets the same badges as any other: the

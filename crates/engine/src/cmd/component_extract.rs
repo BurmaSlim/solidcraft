@@ -28,8 +28,8 @@ use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, ObjectRef, PlaneRef};
 
 use super::{
-    absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
-    same_link_target, session_bodies, stored,
+    absolute, component_key, inherit_properties, link_mesh_feature, link_refused, link_target, read_link, reply, resolve, same_file,
+    same_link_target, session_bodies, stored, took_read,
 };
 use crate::cmd::markups;
 use crate::cmd::measured_body::Timeline;
@@ -1939,10 +1939,10 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     part.path = s.path.clone();
     part.execute("file.save", &json!({"path": shown}))?;
     // The link keeps what the new file holds, as Insert Design's does (#9739).
-    if let Some(read) = file_sha256(&file, s.path.as_deref(), false)
+    if let Ok(bytes) = read_link(&file, s.path.as_deref(), false)
         && let Some(link) = s.doc_mut().links.get_mut(&comp)
     {
-        link.file_sha256 = Some(read);
+        *link = took_read(link, &file, &bytes);
     }
     if structure {
         // As `component.link_mode` does it on the finished link: the parts of the saved design

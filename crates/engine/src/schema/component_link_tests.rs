@@ -422,6 +422,7 @@ fn link_replies_match_the_output_schema() {
         let listed = s.execute("component.links", &json!({})).unwrap_or_else(|e| panic!("{e}"));
         let entry = listed["links"].as_array().and_then(|l| l.iter().find(|e| e["component"] == third["component"])).cloned().unwrap_or_default();
         assert!(entry["found"].is_null() && entry["reason"].is_string() && entry.get("changed").is_none(), "{listed}");
+        assert_eq!(entry["source_values"], "unknown", "{listed}");
         assert_eq!(entry.get("host").is_some(), host, "{listed}");
         matches(output_schema_for::<LinksResult>(), "component.links", &listed);
     }

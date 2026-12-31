@@ -3331,6 +3331,10 @@ fn occurrence_rows_inner(
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
+    // A file that holds other values than its link passes is marked (#23394).
+    let values = crate::browser_links::values(app, placement.component, placement.link_facts.as_ref());
+    let values_tip = values.as_ref().and_then(|v| crate::browser_links::values_tooltip(app, placement.component, v));
+    let differs = values.is_some_and(|v| v.outcome == solidcraft_engine::doc::link_values::Outcome::Differs);
     // A placement a linked design made is locked where that design has it. A top-level placement
     // that can still move shows the free badge where a grounded one shows its pin (#33827).
     let free =
@@ -3338,17 +3342,15 @@ fn occurrence_rows_inner(
     // A kept placement doesn't move on its own either, so it shows only its lock; nor does one a
     // linked design drives, which shows its link.
     let free = free.filter(|_| !placement.kept && !placement.driven);
-    let badges: &[&str] = match (placement.grounded, placement.kept, placement.driven, free.is_some()) {
-        (true, true, true, _) => &["pin", "lock", "link"],
-        (true, true, false, _) => &["pin", "lock"],
-        (true, false, true, _) => &["pin", "link"],
-        (true, false, false, _) => &["pin"],
-        (false, true, true, _) => &["lock", "link"],
-        (false, true, false, _) => &["lock"],
-        (false, false, true, _) => &["link"],
-        (false, false, false, true) => &["free"],
-        (false, false, false, false) => &[],
-    };
+    // Not equal: the file holds other values than its link passes. It shows after the others.
+    let shown = [
+        (placement.grounded, "pin"),
+        (placement.kept, "lock"),
+        (placement.driven, "link"),
+        (free.is_some() && !placement.grounded, "free"),
+        (differs, "differ"),
+    ];
+    let badges: &[&str] = &shown.iter().filter(|(on, _)| *on).map(|(_, badge)| *badge).collect::<Vec<_>>();
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
     #[cfg(test)]
@@ -3444,6 +3446,9 @@ fn occurrence_rows_inner(
         // Near the row's end, clear of an eye there.
         let end = r.eye_at.filter(|e| e.x > rect.center().x).map_or(rect.right() - 12.0, |e| e.x - 24.0);
         crate::scenario::publish_handle(&format!("row:occurrence:{}", key.trim_start_matches("o:")), pos2(end, rect.center().y));
+        if differs {
+            crate::scenario::publish_handle(&format!("differ:occurrence:{}", key.trim_start_matches("o:")), pos2(end, rect.center().y));
+        }
         for (control, at) in [("fold", r.fold_at), ("eye", r.eye_at), ("activate", r.radio_at)] {
             if let Some(at) = at {
                 crate::scenario::publish_handle(&format!("{control}:occurrence:{}", key.trim_start_matches("o:")), at);
@@ -3456,6 +3461,9 @@ fn occurrence_rows_inner(
             ui.label(&placement.tooltip);
             if let Some(link) = &link {
                 ui.label(link.tooltip());
+            }
+            if let Some(text) = &values_tip {
+                ui.label(text);
             }
             if let Some(left) = free {
                 ui.label(tr!("browser.placement_free", count = &left.to_string()));

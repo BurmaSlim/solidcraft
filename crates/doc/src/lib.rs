@@ -106,6 +106,7 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod link_values;
 pub mod lost_edge;
 pub mod markup_image;
 pub mod measured_face;
