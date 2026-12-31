@@ -3406,64 +3406,99 @@ impl Document {
 
     /// Features whose result depends on a parameter (directly or through other parameters).
     pub fn features_using_param(&self, name: &str) -> Vec<u64> {
+        let mut unbounded = u64::MAX;
+        self.features_reading(name, &self.reader_index(), &mut unbounded).unwrap_or_default()
+    }
+
+    /// Each name a parameter's expression reads, with the parameters that read it, so a change
+    /// walks only the parameters it reaches: one pass over the list per round took minutes on a
+    /// long chain of parameters (#23823). Worked out once for any number of names.
+    pub fn reader_index(&self) -> ParamReaders {
         let defs = self.param_defs();
-        let mut affected: BTreeSet<String> = BTreeSet::from([name.to_string()]);
-        // Each parameter's readers, so a change walks only the parameters it reaches: one pass
-        // over the list per round took minutes on a long chain of parameters (#23823).
-        let mut readers: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        for d in &defs {
+        let mut readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, d) in defs.iter().enumerate() {
             for r in expr::references(&d.expr) {
-                readers.entry(r).or_default().push(&d.name);
+                readers.entry(r).or_default().push(i);
             }
         }
         // A text parameter built from others (`'M' + number(n / (1 mm), 0)`) reads them too, and
         // a thread or bolt size names it.
+        let mut texts = Vec::new();
+        let mut text_readers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for t in self.text_params.iter().filter(|t| t.built) {
             for r in crate::text_params::references(&t.text) {
-                readers.entry(r).or_default().push(&t.name);
+                text_readers.entry(r).or_default().push(texts.len());
             }
+            texts.push(t.name.clone());
         }
-        let propagate = |affected: &mut BTreeSet<String>, mut pending: Vec<String>| {
+        ParamReaders { defs, readers, texts, text_readers }
+    }
+
+    /// [`Self::features_using_param`] with its `readers`: each parameter reached and each feature
+    /// field read takes a step of `budget`; `None` once it is spent.
+    pub fn features_reading<'a>(&'a self, name: &'a str, readers: &'a ParamReaders, budget: &mut u64) -> Option<Vec<u64>> {
+        let mut spend = |steps: usize| -> Option<()> {
+            *budget = budget.checked_sub(u64::try_from(steps).ok()?)?;
+            Some(())
+        };
+        // Names borrowed from the readers and the design, each queued once.
+        let mut affected: BTreeSet<&str> = BTreeSet::from([name]);
+        let propagate = |affected: &mut BTreeSet<&'a str>, mut pending: Vec<&'a str>, spend: &mut dyn FnMut(usize) -> Option<()>| {
             while let Some(changed) = pending.pop() {
-                for reader in readers.get(&changed).into_iter().flatten() {
-                    if affected.insert((*reader).to_string()) {
-                        pending.push((*reader).to_string());
+                for reader in readers.of(changed) {
+                    spend(1)?;
+                    if affected.insert(reader) {
+                        pending.push(reader);
                     }
                 }
             }
+            Some(())
         };
-        propagate(&mut affected, vec![name.to_string()]);
+        propagate(&mut affected, vec![name], &mut spend)?;
         let mut out = Vec::new();
+        // What each feature's scan reads is charged before it: its expressions' bytes, the rules it reads, a sketch's every entry.
+        let sheet_bytes: usize = self.sheet.rules.iter().flat_map(|r| r.fields()).map(|(_, e, _)| 1 + e.len()).sum();
+        let plastic_bytes: usize = self.plastic.rules.iter().flat_map(|r| r.fields()).map(|(_, e, _)| 1 + e.len()).sum();
         for f in &self.features {
+            let rules = if f.kind.is_sheet() { sheet_bytes } else { 0 } + if f.kind.is_plastic() { plastic_bytes } else { 0 };
+            spend(1 + f.param_names.len() + rules + f.kind.expressions().iter().map(|e| 1 + e.len()).sum::<usize>())?;
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
             // hashes the rules into their fingerprint.
-            let uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| affected.contains(r));
+            let uses = |field: &str, e: &str| rule_references(field, e).iter().any(|r| affected.contains(r.as_str()));
             let sheet = f.kind.is_sheet() && self.sheet.rules.iter().any(|r| r.fields().iter().any(|(fld, e, _)| uses(fld, e)));
             let plastic = f.kind.is_plastic() && self.plastic.rules.iter().any(|r| r.fields().iter().any(|(fld, e, _)| uses(fld, e)));
-            let mut hit = f.param_names.iter().any(|n| affected.contains(n));
+            let mut hit = f.param_names.iter().any(|n| affected.contains(n.as_str()));
             hit |= sheet || plastic;
-            hit |= f.kind.expressions().iter().any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
-            hit |= f.kind.size_references().iter().any(|r| affected.contains(r));
+            hit |= f.kind.expressions().iter().any(|e| expr::references(e).iter().any(|r| affected.contains(r.as_str())));
+            hit |= f.kind.size_references().iter().any(|r| affected.contains(r.as_str()));
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p));
-                hit |= sketch.patterns.iter().flat_map(|p| p.expressions.values()).any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
-                hit |= sketch.text_exprs().iter().any(|(_, e)| expr::references(e).iter().any(|r| affected.contains(r)));
-                hit |= sketch.text_word_exprs().iter().any(|e| crate::text_params::references(e).iter().any(|r| affected.contains(r)));
+                spend(
+                    2 * (sketch.constraints.len() + sketch.wire_constraints.len() + sketch.links.len()) + sketch.points.len() + sketch.patterns.len(),
+                )?;
+                hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p.as_str()));
+                hit |= sketch
+                    .patterns
+                    .iter()
+                    .flat_map(|p| p.expressions.values())
+                    .any(|e| expr::references(e).iter().any(|r| affected.contains(r.as_str())));
+                hit |= sketch.text_exprs().iter().any(|(_, e)| expr::references(e).iter().any(|r| affected.contains(r.as_str())));
+                hit |= sketch.text_word_exprs().iter().any(|e| crate::text_params::references(e).iter().any(|r| affected.contains(r.as_str())));
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
-                hit |= joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
+                hit |=
+                    joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).any(|e| expr::references(e).iter().any(|r| affected.contains(r.as_str())));
             }
             if hit {
                 out.push(f.id);
                 // Any driven dimension exposed by an affected sketch also propagates downstream (#14426).
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                    let added: Vec<String> =
-                        sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned().collect();
-                    propagate(&mut affected, added);
+                    let added: Vec<&str> =
+                        sketch.driven_dimension_params().into_iter().map(String::as_str).filter(|dp| affected.insert(dp)).collect();
+                    propagate(&mut affected, added, &mut spend)?;
                 }
             }
         }
-        out
+        Some(out)
     }
 
     /// Add a user parameter (refused when the name exists).
@@ -4407,6 +4442,25 @@ pub(crate) mod param_rows_tests {
         doc.assembly.studies[0].params[0].value = "'REV ' + number(A)".into();
         assert!(doc.remove_param("A").is_err(), "built from `A`");
         assert!(doc.remove_param("caption").is_err(), "the study sets it");
+    }
+}
+
+/// Who reads each parameter of a design ([`Document::reader_index`]): each name an expression
+/// reads, with the parameters whose expressions read it, by their place in `defs`, and the built
+/// text parameters whose text reads it, by their place in `texts`.
+pub struct ParamReaders {
+    defs: Vec<expr::ParamDef>,
+    readers: BTreeMap<String, Vec<usize>>,
+    texts: Vec<String>,
+    text_readers: BTreeMap<String, Vec<usize>>,
+}
+
+impl ParamReaders {
+    /// The parameters, and the built text parameters, that read `name`.
+    pub fn of(&self, name: &str) -> impl Iterator<Item = &str> {
+        let params = self.readers.get(name).into_iter().flatten().map(|&i| self.defs[i].name.as_str());
+        let texts = self.text_readers.get(name).into_iter().flatten().map(|&i| self.texts[i].as_str());
+        params.chain(texts)
     }
 }
 

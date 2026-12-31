@@ -212,6 +212,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // The kernel's check of every body, then every edge against the faces it lies near.
     "inspect.check_body",
     "inspect.clearance",
+    // Reads every design file this design links, at every level.
+    "parameters.all_designs",
     "inspect.free_occurrences",
     "inspect.holes",
     "inspect.interference",

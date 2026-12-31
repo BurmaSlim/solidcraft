@@ -119,6 +119,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "parameters.all_designs",
+            reason: "only reads the parameters of the linked designs, for the Parameters window",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "route.guide",
             reason: "takes the cable, the edge and the radius as parameters",
         })

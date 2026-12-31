@@ -103,6 +103,7 @@ const LINK_MODE_CONTRACT: TypedContract<LinkModeParams> = TypedContract::new();
 const LINK_PARAMETERS_CONTRACT: TypedContract<LinkParametersParams> = TypedContract::new();
 const WRITE_VALUES_CONTRACT: TypedContract<crate::schema::component_write_values::WriteLinkValuesParams> = TypedContract::new();
 const DESIGN_PARAMETERS_CONTRACT: TypedContract<DesignParametersParams> = TypedContract::new();
+const ALL_DESIGNS_CONTRACT: TypedContract<crate::schema::parameters_all_designs::AllDesignsParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.insert_design", "Insert Design", crate::checked!("component.insert_design", insert_design)).begins_edit()
@@ -280,6 +281,22 @@ pub static COMMANDS: &[CommandSpec] = &[
          before a configuration row); with component, also what the link passes now: by_name, set ({name: expression}), keep, and \
          changed (true: the file changed since this design read it); reads the file, changes nothing",
     ),
+    CommandSpec::new("parameters.all_designs", "Parameters in All Designs", crate::checked!("parameters.all_designs", write_values::all_designs::all_designs))
+        .icon("list")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&ALL_DESIGNS_CONTRACT)
+        .output(output_schema_for::<crate::schema::parameters_all_designs::AllDesignsResult>)
+        .params(
+            "filter?: text in the name, passed_only?: bool, component?: id or name of a linked component → every number user parameter of \
+             this design and of each design file it links, at every level, once per placement, read from the files and built nowhere: \
+             files [path], placements [{parent, component, name, file, state}] and rows [{name, value (mm or degrees), display_value, unit, \
+             expression, state, why?, defined_in, set_by?, passed_to, kept_own_in [{placement, why}], used_by [{file, features}]}], places \
+             as indices; a row is at the highest placement whose value is not passed to it by name; a placement that can't be read is one \
+             row (missing, unreadable, loop, too_deep); a value only a build gives, or that doesn't work out, is not_worked_out; \
+             changed_since_read: the model shows an old file or bodies an edit could not drive; truncated with why past a limit. Reads files; writes none, changes nothing",
+        ),
     CommandSpec::new("component.links", "List Links", crate::checked!("component.links", list_links))
         .icon("chain")
         .noundo()
@@ -2072,13 +2089,7 @@ fn configuration_mismatch(doc: &Document, row: u64) -> &'static str {
 fn selected_configuration(link: &DesignLink) -> Option<SelectedConfiguration> {
     // The plain values alone: one the link works out is what it last gave, worked out again by
     // its drive (`parameters::link_bodies`), not a value to open the design with.
-    let parameters = if parameters::drives(link) {
-        let plain =
-            link.parameters.iter().filter(|(name, _)| parameters::works_out(link, name).is_none()).map(|(n, v)| (n.clone(), v.clone())).collect();
-        LinkParameters::intern(&plain)
-    } else {
-        LinkParameters::intern(&link.parameters)
-    };
+    let parameters = LinkParameters::intern(&parameters::plain_values(link));
     (link.configuration.is_some() || parameters.is_some()).then_some(SelectedConfiguration {
         row: link.configuration,
         identity: link.configuration_identity,
@@ -2465,6 +2476,11 @@ fn remember_read(
 /// The bytes of the source at `file`, which must not be the design saved at `own`.
 /// `any`: an importer plugin's file, which may have any name.
 fn read_link(file: &Path, own: Option<&str>, any: bool) -> Result<Vec<u8>> {
+    read_link_kind(file, own, any).0
+}
+
+/// [`read_link`], and whether it failed because no file is there.
+fn read_link_kind(file: &Path, own: Option<&str>, any: bool) -> (Result<Vec<u8>>, bool) {
     let shown = file.display().to_string();
     // A network location only when its server is allowed, a device never: judged from the text
     // before anything is asked of the disk (on Windows, resolving or reading `\\host\share\x`
@@ -2472,9 +2488,12 @@ fn read_link(file: &Path, own: Option<&str>, any: bool) -> Result<Vec<u8>> {
     // `read_linked_file` says why it is refused.
     let reachable = solidcraft_io::vfs::design_path_refusal(&shown, own).is_none();
     if reachable && let Some(own) = own.filter(|o| same_file(Path::new(o), file)) {
-        return Err(component_cycle_error([absolute(Path::new(own)), file.to_path_buf()]));
+        return (Err(component_cycle_error([absolute(Path::new(own)), file.to_path_buf()])), false);
     }
-    read_linked_file(file, own, any).map_err(|e| EngineError::Other(e.reason))
+    match read_linked_file(file, own, any) {
+        Ok(bytes) => (Ok(bytes), false),
+        Err(e) => (Err(EngineError::Other(e.reason)), e.state == LinkState::Missing),
+    }
 }
 
 /// [`read_link`] of a design, which must not link back to the design saved at `own` through

@@ -32,6 +32,9 @@ use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.write_link_values";
 
+#[path = "component_link_all_designs.rs"]
+pub(super) mod all_designs;
+
 /// What is known of one placement of a file: a linked component, of this design or of a file read here, that links it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PlacementFacts {
@@ -106,6 +109,10 @@ pub(super) struct FileFacts {
     pub late: Option<Reason>,
     /// The placement whose side the call chose for it: the file of the design that holds it (`None`: this design) and its component.
     pub choice: Option<(Option<String>, u64)>,
+    /// A listing's read: no file is there.
+    pub missing: bool,
+    /// A listing's read: not read, past what one listing reads ([`MAX_LISTED_FILES`], [`MAX_LISTED_BYTES`]).
+    pub cut: bool,
 }
 
 /// A file prepared in memory at the new values.
@@ -952,8 +959,8 @@ fn gather(s: &Session, request: &Request, tabs: &[String], given: &[TabSnapshot]
             by_file.entry(file).or_default().push(i);
         }
     }
-    let read = Given { open: &open, tabs: given, by_file: &by_file };
-    let (mut nodes, mut facts, edges, mut stamps) = read_all(s, &read, own.as_ref());
+    let read = Given { open: &open, tabs: given, by_file: &by_file, listing: false };
+    let (mut nodes, mut facts, edges, mut stamps) = read_all(&s.doc, s.path.as_deref(), &read, own.as_ref());
     // What each tab given records and names in its live design, whatever its own row: two tabs of one file, or one that can't be written,
     // still hold their records. Its own backup is what its file was: a file this call would replace there is left out.
     let mut tab_names: Vec<(String, BTreeSet<String>)> = Vec::new();
@@ -1062,26 +1069,51 @@ struct Given<'a> {
     open: &'a BTreeSet<String>,
     tabs: &'a [TabSnapshot],
     by_file: &'a BTreeMap<String, Vec<usize>>,
+    /// A listing of the files' parameters (`parameters.all_designs`), which writes nothing: each name is refused as a link refuses it
+    /// before the disk is asked anything, this design's link to its own file is an edge, the reads stop at [`MAX_LISTED_FILES`] and
+    /// [`MAX_LISTED_BYTES`], and nothing only a write needs is asked (the backups, the names the files lead to, their own values).
+    listing: bool,
 }
+
+/// The most files one listing reads, the most links it follows, and the most bytes it keeps in all: each file's, and what it expands to.
+const MAX_LISTED_FILES: usize = 2000;
+pub(super) const MAX_LISTED_LINKS: usize = 100_000;
+const MAX_LISTED_BYTES: usize = 512 << 20;
 
 /// Every design file this design reaches through design links, also through links that pass no values, each read once by its real path,
 /// stamped just before; and each link. A file that can't be read has no links. The STEP and importer files the designs link are stamped:
 /// a design saved without their bodies reads them back when it is opened.
-fn read_all(s: &Session, given: &Given, own: Option<&String>) -> (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<(String, Option<FileStamp>)>) {
+fn read_all(
+    design: &Document,
+    path: Option<&str>,
+    given: &Given,
+    own: Option<&String>,
+) -> (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<(String, Option<FileStamp>)>) {
     let (mut nodes, mut facts, mut edges, mut stamps): (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<_>) = Default::default();
+    let (mut read_bytes, cap) = (0usize, MAX_LISTED_BYTES);
+    #[cfg(test)]
+    let cap = LISTED_BYTES.with(std::cell::Cell::get).unwrap_or(cap);
+    // A listing's one node for every file past its limits, which names none of them: what it keeps stays within them.
+    let mut cut_off = None;
     // A file is one node by its real path, whatever refuses one of its names: a refusal is its placement's.
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
     let mut todo: Vec<Option<usize>> = vec![None];
     while let Some(owner) = todo.pop() {
-        if !going(&owner) {
+        let links_left = if given.listing { MAX_LISTED_LINKS.saturating_sub(edges.len()) } else { usize::MAX };
+        if !going(&owner) || links_left == 0 {
             break;
         }
-        let from = owner.map(|o| facts[o].path.clone()).or_else(|| s.path.clone());
-        let Some(doc) = owner.map_or(Some(&*s.doc), |o| nodes[o].doc.as_ref()) else { continue };
+        let from = owner.map(|o| facts[o].path.clone()).or_else(|| path.map(str::to_owned));
+        let Some(doc) = owner.map_or(Some(design), |o| nodes[o].doc.as_ref()) else { continue };
         let mut followed = Vec::new();
-        for (component, link) in doc.links.iter().filter(|(_, l)| !l.path.is_empty()).take_while(going) {
+        // Each feature by its id, the first of an id as `Document::feature` finds it, once for all of the design's links.
+        let mut features = BTreeMap::new();
+        doc.features.iter().filter(|_| !doc.links.is_empty()).for_each(|f| _ = features.entry(f.id).or_insert(f));
+        // Only design links count toward a listing's links: it asks nothing of the others.
+        let links = doc.links.iter().filter(|(_, l)| !l.path.is_empty() && (!given.listing || l.is_design()));
+        for (component, link) in links.take(links_left).take_while(going) {
             if !link.is_design() {
-                if refused(from.as_deref(), &link.path).is_none() {
+                if !given.listing && refused(from.as_deref(), &link.path).is_none() {
                     let whole = absolute(&resolve(from.as_deref(), &link.path)).display().to_string();
                     stamps.push((whole.clone(), stamp(&whole)));
                 }
@@ -1089,18 +1121,23 @@ fn read_all(s: &Session, given: &Given, own: Option<&String>) -> (Vec<Node>, Vec
             }
             // What the name refuses is known from its text and the design, before the disk is asked anything about it; a placement
             // whose linked bodies are gone still names its file.
-            let gone = !matches!(doc.feature(link.feature).filter(|f| f.component == *component).map(|f| &f.kind), Some(FeatureKind::Import { .. }));
+            let feature = features.get(&link.feature).filter(|f| f.component == *component).map(|f| &f.kind);
+            let gone = !matches!(feature, Some(FeatureKind::Import { .. }));
             followed.push((*component, link.path.clone(), link.feature, gone));
         }
         for (component, name, feature, gone) in followed.into_iter().take_while(going) {
             let from = from.as_deref();
-            let (file, whole) = (named(from, &name), absolute(&resolve(from, &name)));
-            let refused = refused(from, &name)
+            // A listing refuses what a link refuses, both spellings, before anything else is asked.
+            let refused_name = given.listing.then(|| super::link_refused(from, &name).err()).flatten().map(|e| e.to_string());
+            let whole = absolute(&resolve(from, &name));
+            let file = if refused_name.is_some() { Named::Refused(resolve(from, &name).display().to_string()) } else { named(from, &name) };
+            let refused = refused_name
+                .or_else(|| refused(from, &name))
                 .or_else(|| gone.then(|| format!("its linked bodies (feature {feature}) are gone; break the link or insert the design again")));
             let named_otherwise = matches!(&file, Named::File(real) if *real != compared(&whole));
             let child = match &file {
                 Named::File(path) if Some(path) == own => {
-                    if owner.is_none() {
+                    if owner.is_none() && !given.listing {
                         continue;
                     }
                     stamps.push((whole.display().to_string(), stamp(&whole.display().to_string())));
@@ -1109,13 +1146,21 @@ fn read_all(s: &Session, given: &Given, own: Option<&String>) -> (Vec<Node>, Vec
                 Named::File(path) | Named::Refused(path) => Some(match index.get(path) {
                     // Read now through a name that is not refused, when every name before it was.
                     Some(&at) if matches!(file, Named::File(_)) && matches!(nodes[at].named, Named::Refused(_)) => {
-                        (nodes[at], facts[at]) = read_node(given, &file, &whole, from);
+                        let kept;
+                        (nodes[at], facts[at], kept) = read_node(given, &file, &whole, from, cap.saturating_sub(read_bytes));
+                        read_bytes = read_bytes.saturating_add(kept);
                         todo.push(Some(at));
                         at
                     }
                     Some(&at) => at,
+                    None if given.listing && (nodes.len() >= MAX_LISTED_FILES || read_bytes >= cap) => *cut_off.get_or_insert_with(|| {
+                        nodes.push(Node { named: file.clone(), read: None, doc: None, prepared: None, tab: None, content: None });
+                        facts.push(FileFacts { cut: true, ..FileFacts::default() });
+                        nodes.len() - 1
+                    }),
                     None => {
-                        let (node, f) = read_node(given, &file, &whole, from);
+                        let (node, f, kept) = read_node(given, &file, &whole, from, cap.saturating_sub(read_bytes));
+                        read_bytes = read_bytes.saturating_add(kept);
                         index.insert(path.clone(), nodes.len());
                         todo.push(Some(nodes.len()));
                         nodes.push(node);
@@ -1124,6 +1169,8 @@ fn read_all(s: &Session, given: &Given, own: Option<&String>) -> (Vec<Node>, Vec
                     }
                 }),
             };
+            // A listing asks nothing more of a link's file by this name.
+            let whole = if given.listing { PathBuf::new() } else { whole };
             edges.push(Edge { owner, component, child, whole, refused, named_otherwise });
         }
     }
@@ -1132,8 +1179,10 @@ fn read_all(s: &Session, given: &Given, own: Option<&String>) -> (Vec<Node>, Vec
 
 /// The facts of one file, from one read of it through `whole`, the name the design at `from` links it by (its stamp taken just before),
 /// and that read. A design open in a tab given is read from that tab: its values, its links and what they pass are the tab's; its bytes on
-/// disk are read for what the links that record them compare.
-fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>) -> (Node, FileFacts) {
+/// disk are read for what the links that record them compare. A listing keeps no file past `left` bytes, counted with what it expands to: one
+/// whose stamp says it is larger is not read, one that expands past is not read as a design, and either is cut off. With the bytes it
+/// keeps: all that are left once one is cut off, so that no other file is read.
+fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>, left: usize) -> (Node, FileFacts, usize) {
     let path = match file {
         Named::File(path) | Named::Refused(path) => path.clone(),
     };
@@ -1144,11 +1193,32 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>) -> (
         let then = stamp(&name);
         (name, then)
     });
+    let cut = |path| {
+        (
+            Node { named: file.clone(), read: None, doc: None, prepared: None, tab: None, content: None },
+            FileFacts { path, cut: true, ..FileFacts::default() },
+            usize::MAX,
+        )
+    };
+    if given.listing && seen.as_ref().and_then(|(_, then)| then.as_ref()).is_some_and(|then| then.len > left as u64) {
+        return cut(path);
+    }
+    let mut missing = false;
     let read = reads.then(|| {
         asked_of(whole);
-        super::read_link(whole, from, false).map_err(|e| e.to_string())
+        let (read, gone) = super::read_link_kind(whole, from, false);
+        missing = gone;
+        read.map_err(|e| e.to_string())
     });
     let bytes = read.as_ref().and_then(|read| read.as_ref().ok());
+    let kept = if given.listing {
+        bytes.map_or(0, |bytes| bytes.len().saturating_add(solidcraft_io::design_expanded_size(bytes).try_into().unwrap_or(usize::MAX)))
+    } else {
+        0
+    };
+    if kept > left {
+        return cut(path);
+    }
     let digest = bytes.map(|bytes| DesignLink::file_digest(bytes));
     let doc = bytes.map(|bytes| super::read_document(Path::new(&path), bytes, false).map(|(doc, _)| doc).map_err(|e| e.to_string()));
     let unreadable = match (&read, &doc) {
@@ -1157,11 +1227,11 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>) -> (
     };
     let mut doc = doc.and_then(std::result::Result::ok);
     let disk = seen.as_ref().and_then(|(_, then)| *then);
-    let mut f = FileFacts { digest, seen, ..FileFacts::default() };
-    let mut carries = bytes.is_some_and(|bytes| signed(bytes));
+    let mut f = FileFacts { digest, seen, missing, ..FileFacts::default() };
+    let mut carries = !given.listing && bytes.is_some_and(|bytes| signed(bytes));
     // Its own links and its drawings' sources, as it names them: a tab's file as saved still names them too.
     let names = |doc: &Document| -> BTreeSet<String> { link_paths(doc).filter_map(|name| linked_file(Some(&path), name)).collect() };
-    let saved_names = doc.as_ref().map(names).unwrap_or_default();
+    let saved_names = doc.as_ref().filter(|_| !given.listing).map(names).unwrap_or_default();
     let tabs = if reads { given.by_file.get(&path).map_or(&[][..], Vec::as_slice) } else { &[] };
     let tab = match tabs {
         [] => None,
@@ -1179,16 +1249,16 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>) -> (
         }
     };
     // A write replaces the file and its backup; a tab's are not replaced.
-    if reads && tabs.is_empty() {
+    if reads && tabs.is_empty() && !given.listing {
         let backup = real(&solidcraft_io::backup_path(Path::new(&path)));
         f.in_tab = given.open.contains(&path) || given.open.contains(&backup);
         f.backup = Some(backup);
     }
-    if reads {
+    if reads && !given.listing {
         f.names = doc.as_ref().map(names).unwrap_or_default();
         f.names.extend(saved_names);
     }
-    if let Some(doc) = &doc {
+    if let Some(doc) = doc.as_ref().filter(|_| !given.listing) {
         f.newer = doc.newer_file.is_some() || doc.drawings.iter().any(|drawing| drawing.newer_file.is_some());
         f.signed = carries;
         f.own = doc.own_parameter_values();
@@ -1209,7 +1279,7 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>) -> (
     }
     (f.path, f.unreadable) = (path, unreadable);
     let read = read.and_then(std::result::Result::ok).map(|bytes| Read { file: whole.to_path_buf(), bytes, disk });
-    (Node { named: file.clone(), read, doc, prepared: None, tab, content: None }, f)
+    (Node { named: file.clone(), read, doc, prepared: None, tab, content: None }, f, kept)
 }
 
 /// Why a save must not replace `backup`: it holds anything but a design, or can't be read. None is there to replace, or it is a design,
@@ -2084,6 +2154,10 @@ thread_local! {
     pub(super) static FAIL_SAVE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Tests: the lookup of a backup's directory entry fails.
     pub(super) static FAIL_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: how many times a listing has worked out a file's digests.
+    pub(super) static DIGESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the most bytes one listing keeps.
+    pub(super) static LISTED_BYTES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests: Cancel comes as the disk is asked for the file of this number; the files asked for.
     pub(super) static ASKED: std::cell::RefCell<(Option<usize>, Vec<PathBuf>)> = const { std::cell::RefCell::new((None, Vec::new())) };
 }

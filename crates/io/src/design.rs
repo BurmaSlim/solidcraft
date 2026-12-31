@@ -199,6 +199,16 @@ pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)
 }
 
+/// The bytes a design file's parts expand to as it is read: a container's as its directory declares them (its reader refuses a part
+/// that expands past that), a plain file's its own. 0 for a container whose directory can't be read, which no reader opens.
+pub fn design_expanded_size(bytes: &[u8]) -> u64 {
+    if !is_design_container(bytes) {
+        return bytes.len() as u64;
+    }
+    let parts = |mut zip: zip::ZipArchive<_>| (0..zip.len()).filter_map(|i| zip.by_index_raw(i).ok().map(|p| p.size())).fold(0, u64::saturating_add);
+    zip::ZipArchive::new(Cursor::new(bytes)).map_or(0, parts)
+}
+
 fn fields(pairs: impl IntoIterator<Item = (&'static str, Value)>) -> Map<String, Value> {
     pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }

@@ -220,19 +220,19 @@ fn reported(text: &str) -> Option<f64> {
 }
 
 /// This design's parameter values, to work out a link's expressions in.
-struct Host {
-    values: BTreeMap<String, expr::Value>,
+pub(super) struct Host {
+    pub(super) values: BTreeMap<String, expr::Value>,
     /// The names of this design's user parameters, for a link that sets parameters by name.
-    user: std::collections::BTreeSet<String>,
+    pub(super) user: std::collections::BTreeSet<String>,
     doc_len: f64,
 }
 
 impl Host {
-    fn of(s: &Session) -> Host {
+    pub(super) fn of(s: &Session) -> Host {
         Host::of_doc(&s.doc)
     }
 
-    fn of_doc(doc: &solidcraft_doc::Document) -> Host {
+    pub(super) fn of_doc(doc: &solidcraft_doc::Document) -> Host {
         let doc_len = expr::unit_info(doc.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
         let user = doc.params.iter().filter(|p| !p.model).map(|p| p.name.clone()).collect();
         Host { values: doc.param_values().0, user, doc_len }
@@ -314,6 +314,79 @@ pub(super) fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::P
     !param.model && !solidcraft_doc::text_params::is_text_unit(&param.unit) && doc.text_param(&param.name).is_none()
 }
 
+/// How a link gives one parameter of its design a value ([`link_values`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Took {
+    /// Worked out from its expression.
+    Expression,
+    /// Taken by name from the design that holds the link.
+    Named,
+    /// Its name is taken, but it keeps its own value: why (the kinds don't agree, or the value doesn't work out).
+    NamedKept(String),
+}
+
+/// The plain values `link` gives its design (`component.set_link_parameters`), without the ones it works out, which it last gave.
+pub(super) fn plain_values(link: &DesignLink) -> BTreeMap<String, String> {
+    let worked_out = |name: &String| drives(link) && works_out(link, name).is_some();
+    link.parameters.iter().filter(|(name, _)| !worked_out(name)).map(|(n, v)| (n.clone(), v.clone())).collect()
+}
+
+/// The values `link` gives `doc`, its design, worked out in `host`'s design as the drive works them out: on top of `plain`, its plain
+/// values, each expression, then each number user parameter it takes by name; with how each worked-out one was given. `strict` (the
+/// link's settings are being set): a kept parameter must be one the link could set. `shown` names the design in what is said.
+pub(super) fn link_values<'a>(
+    doc: &'a solidcraft_doc::Document,
+    link: &'a DesignLink,
+    plain: BTreeMap<String, String>,
+    strict: bool,
+    host: &Host,
+    shown: &str,
+) -> Result<(BTreeMap<String, String>, Vec<(&'a str, Took)>)> {
+    let parameters = &link.parameter_expressions;
+    let kept = &link.parameters_kept;
+    if strict && let Some(name) = kept.iter().find(|name| !doc.param(name).is_some_and(|p| settable(doc, p))) {
+        return Err(EngineError::Other(format!("{shown} has no number user parameter `{name}` to keep")));
+    }
+    // Each parameter to set: its name, its expression, and whether it is set by its name.
+    let mut wanted: Vec<(&str, &str, bool)> = parameters.iter().map(|(n, e)| (n.as_str(), e.as_str(), false)).collect();
+    if link.parameters_by_name {
+        wanted.extend(
+            doc.params
+                .iter()
+                .filter(|p| settable(doc, p) && !parameters.contains_key(&p.name) && !kept.contains(&p.name) && host.user.contains(&p.name))
+                .map(|p| (p.name.as_str(), p.name.as_str(), true)),
+        );
+    }
+    // The plain values the link gives (`component.set_link_parameters`) stay as given; the ones
+    // it works out go over those of the same names.
+    let mut applied = plain;
+    if let Some(why) = applied.keys().find_map(|name| works_out(link, name)) {
+        return Err(EngineError::Other(why));
+    }
+    let mut took = Vec::with_capacity(wanted.len());
+    for (name, e, named) in wanted {
+        let param = doc.param(name).ok_or_else(|| EngineError::Other(format!("{shown} has no user parameter `{name}`")))?;
+        if param.model {
+            return Err(EngineError::Other(format!("`{name}` in {shown} belongs to a dimension or feature input: a link sets user parameters only")));
+        }
+        if solidcraft_doc::text_params::is_text_unit(&param.unit) || doc.text_param(name).is_some() {
+            return Err(EngineError::Other(format!("`{name}` in {shown} is a text parameter: a link sets number parameters only")));
+        }
+        let value = if named { host.named(e, param.kind(), &param.unit) } else { host.value(e, param.kind(), &param.unit) };
+        match value {
+            Ok(text) => {
+                applied.insert(name.to_string(), text);
+                took.push((name, if named { Took::Named } else { Took::Expression }));
+            }
+            // A parameter that only shares a name keeps its own value when the two don't agree
+            // (an angle here, a length there).
+            Err(why) if named => took.push((name, Took::NamedKept(why))),
+            Err(why) => return Err(EngineError::Other(format!("`{name}` = `{e}`: {why}"))),
+        }
+    }
+    Ok((applied, took))
+}
+
 /// The linked design at `file` (`bytes`) with the values `link` gives it in `host`'s design:
 /// the values are worked out against the design's parameters, and the design is built with them
 /// as any link's values are (`design_bodies`: within the limits the design declares, on the
@@ -341,50 +414,17 @@ fn driven_bodies(
         }
         doc.apply_configuration(row).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     }
-    let parameters = &link.parameter_expressions;
-    let kept = &link.parameters_kept;
-    if strict && let Some(name) = kept.iter().find(|name| !doc.param(name).is_some_and(|p| settable(&doc, p))) {
-        return Err(EngineError::Other(format!("{shown} has no number user parameter `{name}` to keep")));
-    }
-    // Each parameter to set: its name, its expression, and whether it is set by its name.
-    let mut wanted: Vec<(String, String, bool)> = parameters.iter().map(|(n, e)| (n.clone(), e.clone(), false)).collect();
-    if link.parameters_by_name {
-        wanted.extend(
-            doc.params
-                .iter()
-                .filter(|p| settable(&doc, p) && !parameters.contains_key(&p.name) && !kept.contains(&p.name) && host.user.contains(&p.name))
-                .map(|p| (p.name.clone(), p.name.clone(), true)),
-        );
-    }
-    // The plain values the link gives (`component.set_link_parameters`) stay as given; the ones
-    // it works out go over those of the same names.
-    let mut applied: BTreeMap<String, String> = super::link_parameters::parameters_map(configuration);
-    if let Some(why) = applied.keys().find_map(|name| works_out(link, name)) {
-        return Err(EngineError::Other(why));
-    }
+    let (applied, took) = link_values(&doc, link, super::link_parameters::parameters_map(configuration), strict, host, &shown)?;
     // What the drive has to say: a parameter that keeps its own value, and what the linked
     // design's own links said. It goes to the reply of the command that set the link going
     // (with the link's bodies) and to this thread's report, for a value edit's `link_warnings`.
-    let mut said = Vec::new();
-    for (name, e, named) in wanted {
-        let param = doc.param(&name).ok_or_else(|| EngineError::Other(format!("{shown} has no user parameter `{name}`")))?;
-        if param.model {
-            return Err(EngineError::Other(format!("`{name}` in {shown} belongs to a dimension or feature input: a link sets user parameters only")));
-        }
-        if solidcraft_doc::text_params::is_text_unit(&param.unit) || doc.text_param(&name).is_some() {
-            return Err(EngineError::Other(format!("`{name}` in {shown} is a text parameter: a link sets number parameters only")));
-        }
-        let value = if named { host.named(&e, param.kind(), &param.unit) } else { host.value(&e, param.kind(), &param.unit) };
-        match value {
-            Ok(text) => {
-                applied.insert(name, text);
-            }
-            // A parameter that only shares a name keeps its own value when the two don't agree
-            // (an angle here, a length there).
-            Err(why) if named => said.push(format!("`{name}` in {shown} keeps its own value: {why}")),
-            Err(why) => return Err(EngineError::Other(format!("`{name}` = `{e}`: {why}"))),
-        }
-    }
+    let mut said: Vec<String> = took
+        .into_iter()
+        .filter_map(|(name, took)| match took {
+            Took::NamedKept(why) => Some(format!("`{name}` in {shown} keeps its own value: {why}")),
+            _ => None,
+        })
+        .collect();
     let selected = super::link_parameters::with_parameters(
         configuration.filter(|c| c.row.is_some()).map(|c| SelectedConfiguration { parameters: None, ..c }),
         &applied,
@@ -687,14 +727,7 @@ pub(super) fn link_facts_in(
     file: solidcraft_doc::link_values::FileSeen,
 ) -> solidcraft_doc::link_values::LinkFacts {
     let host = Host::of_doc(doc);
-    let new_match = link.parameters_by_name
-        && link.parameter_units.iter().any(|(name, unit)| {
-            host.user.contains(name)
-                && !link.parameter_expressions.contains_key(name)
-                && !link.parameters_kept.contains(name)
-                && !link.parameters.contains_key(name)
-                && host.named(name, Kind::from_unit(unit), unit).is_ok()
-        });
+    let new_match = matches_newly(&host, link, link.parameter_units.iter().map(|(name, unit)| (name.as_str(), Kind::from_unit(unit), unit.as_str())));
     // Every passed value is looked at, so an expression that no longer works out is found whatever the names' order.
     let one = |name: &String| DesignLink {
         parameters: link.parameters.iter().filter(|(n, _)| *n == name).map(|(n, v)| (n.clone(), v.clone())).collect(),
@@ -710,6 +743,19 @@ pub(super) fn link_facts_in(
     solidcraft_doc::link_values::LinkFacts { file, passes_other_values, new_match }
 }
 
+/// Whether `link` sets parameters by name and `host` newly has one of the same name and kind that it doesn't pass yet, among its
+/// design's settable `names` (name, kind, unit).
+pub(super) fn matches_newly<'n>(host: &Host, link: &DesignLink, mut names: impl Iterator<Item = (&'n str, Kind, &'n str)>) -> bool {
+    link.parameters_by_name
+        && names.any(|(name, kind, unit)| {
+            host.user.contains(name)
+                && !link.parameter_expressions.contains_key(name)
+                && !link.parameters_kept.contains(name)
+                && !link.parameters.contains_key(name)
+                && host.named(name, kind, unit).is_ok()
+        })
+}
+
 fn component_name(s: &Session, comp: u64) -> String {
     s.doc.components.iter().find(|c| c.id == comp).map_or_else(|| comp.to_string(), |c| c.name.clone())
 }
@@ -718,7 +764,7 @@ fn component_name(s: &Session, comp: u64) -> String {
 /// unit it gave each in): a parameter it sets that it gave no value yet, or one set by name that
 /// this design no longer has, counts as changed. Why not, when one of its own expressions no
 /// longer works out.
-fn values_changed(host: &Host, link: &DesignLink) -> std::result::Result<bool, String> {
+pub(super) fn values_changed(host: &Host, link: &DesignLink) -> std::result::Result<bool, String> {
     if link.parameter_expressions.keys().any(|n| !link.parameters.contains_key(n)) {
         return Ok(true);
     }

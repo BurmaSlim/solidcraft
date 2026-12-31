@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.parameters_all_designs": "Parameters in All Designs"
+  },
+  "ar": {
+    "cmd.parameters_all_designs": "المعاملات في كل التصاميم"
+  },
+  "de": {
+    "cmd.parameters_all_designs": "Parameter in allen Konstruktionen"
+  },
+  "he": {
+    "cmd.parameters_all_designs": "פרמטרים בכל התכנים"
+  },
+  "ja": {
+    "cmd.parameters_all_designs": "すべての設計のパラメーター"
+  },
+  "ko": {
+    "cmd.parameters_all_designs": "모든 설계의 매개변수"
+  },
+  "vi": {
+    "cmd.parameters_all_designs": "Tham số trong mọi thiết kế"
+  },
+  "zh": {
+    "cmd.parameters_all_designs": "所有设计中的参数"
+  }
+}

@@ -542,6 +542,7 @@ panel.sash.reset                  application panel layout; no geometry (crates/
 panel.sash.right                  application panel layout; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.sash.up                     application panel layout; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.toggle                      application panel layout; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
+parameters.all_designs            parameter listing over linked design files, read and never built; tested in crates/engine/src/cmd/component_link_all_designs_tests.rs
 parameters.comment                parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.complete               parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.delete                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
