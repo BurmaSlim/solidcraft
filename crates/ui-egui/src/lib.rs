@@ -2091,6 +2091,7 @@ impl SolveApp {
             app.docs.view_memory =
                 view_memory::Store::Folder(std::env::temp_dir().join(format!("solidcraft-ui-test-view-memory-{}", std::process::id())));
         }
+        documents::note_open_designs(&mut app);
         app
     }
 
@@ -2878,6 +2879,8 @@ impl SolveApp {
         selected_before: Vec<solidcraft_engine::Sel>,
         r: Result<Value, String>,
     ) -> Result<Value, String> {
+        // The command may have given the tab another file (a save, an open).
+        documents::note_open_designs(self);
         self.drop_stale_undo(revision);
         // The design tab the command was given in: one that switches tabs (`view.next_tab`, a
         // design opened or closed) brings in another design's session, whose revision says

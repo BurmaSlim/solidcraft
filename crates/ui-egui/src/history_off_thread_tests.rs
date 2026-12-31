@@ -933,6 +933,117 @@ fn an_agent_continuous_frame_member_reuses_the_worker_result() {
     assert_eq!(h.app.session.model.state().bodies[0].name, "Hoop");
 }
 
+/// Write Values to Design asked for through the control channel, and by the chat of a master behind the shown tab, both queued with
+/// computing ahead on: each write is made once, on the design itself, and a file open in a tab is left alone, whatever name its tab
+/// opened it by and whether a tab was opened on it or saved as it.
+#[cfg(unix)]
+#[test]
+fn a_queued_write_of_link_values_runs_once_and_leaves_the_files_of_tabs_alone() {
+    use solidcraft_engine::{Session, io::backup_path};
+    const COMMAND: &str = "component.write_link_values";
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let dir = h.dir.canonicalize().unwrap();
+    let [door, shelf, frame] = ["door.sc", "shelf.sc", "frame.sc"].map(|file| dir.join(file));
+    let mut master = Session::default();
+    master.execute("parameters.add", &json!({"name": "value", "expression": "9 mm"})).unwrap();
+    for (path, name) in [(&door, "Door"), (&shelf, "Shelf"), (&frame, "Frame")] {
+        let mut part = Session::default();
+        part.execute("parameters.add", &json!({"name": "h", "expression": "5 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": 20, "height": "h"})).unwrap();
+        part.execute("file.save", &json!({"path": path})).unwrap();
+        master.execute("component.insert_design", &json!({"path": path, "name": name, "parameter_expressions": {"h": "value"}})).unwrap();
+    }
+    master.execute("file.save", &json!({"path": dir.join("master.sc")})).unwrap();
+    // The shelf is opened by a name that leads to it through a symbolic link.
+    std::fs::create_dir_all(dir.join("far/deep")).unwrap();
+    std::os::unix::fs::symlink(dir.join("far/deep"), dir.join("alias")).unwrap();
+    let opened = dir.join("alias/../../shelf.sc").display().to_string();
+    let mut tab = Session::default();
+    tab.execute("doc.open", &json!({"path": opened})).unwrap();
+    assert_eq!(tab.path.as_ref(), Some(&opened));
+    crate::documents::adopt(&mut h.app, tab);
+    crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+    let blank = h.app.docs.active_tab();
+    // As a design read beside the window comes: its session was a copy's.
+    let mut made = h.app.session.scratch();
+    made.replace_design(master);
+    crate::documents::open_tab(&mut h.app, made).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let before = [&door, &shelf, &frame].map(|path| std::fs::read(path).unwrap());
+    let states = |reply: &serde_json::Value| {
+        let rows = reply["result"]["files"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        rows.iter().map(|row| row["reason"].as_str().or(row["state"].as_str()).unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let written = |path: &std::path::Path, was: &[u8], value: &str| {
+        assert_eq!(std::fs::read(backup_path(path)).unwrap(), was, "written once: the backup is the version before");
+        let mut alone = Session::default();
+        alone.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(alone.doc.own_parameter_values()["h"], value);
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let call = |h: &mut Harness, params| {
+        let asked = ask(&tx, "engine.execute", json!({"command": COMMAND, "params": params}));
+        reply_to(h, &asked)
+    };
+    assert!(!crate::control_job::computes_ahead(COMMAND, &json!({"preview": "token"})));
+    let shown = call(&mut h, json!({"dry_run": true}));
+    assert_eq!(states(&shown), ["ready", "ready", "open_in_tab"], "{shown}");
+    let steps = h.app.session.undo.len();
+    let done = call(&mut h, json!({"preview": shown["result"]["preview"], "files": [door]}));
+    assert_eq!((&done["result"]["committed"], std::fs::read(&door).unwrap()), (&json!(false), before[0].clone()), "another request: {done}");
+    let shown = call(&mut h, json!({"dry_run": true, "files": [door]}));
+    let done = call(&mut h, json!({"preview": shown["result"]["preview"], "files": [door]}));
+    assert_eq!((states(&done), h.app.session.undo.len()), (vec!["saved".into(), "not_chosen".into(), "open_in_tab".into()], steps + 1), "{done}");
+    written(&door, &before[0], "9 mm");
+    // Its record of the door is the one a link made from the file now keeps.
+    let mut fresh = Session::default();
+    fresh.execute("component.insert_design", &json!({"path": door})).unwrap();
+    let recorded = h.app.session.doc.links.values().find(|l| l.path.ends_with("door.sc")).unwrap();
+    assert_eq!(recorded.file_sha256, fresh.doc.links.values().next().unwrap().file_sha256);
+
+    // The master behind a tab opened on the door, and another tab behind saved as the frame meanwhile.
+    h.app.run("parameters.change", json!({"name": "value", "expression": "8 mm"})).unwrap();
+    let master = h.app.docs.active_tab();
+    let mut front = Session::default();
+    front.execute("doc.open", &json!({"path": door})).unwrap();
+    crate::documents::open_tab(&mut h.app, front).unwrap();
+    let door_now = std::fs::read(&door).unwrap();
+    let ctx = h.ctx.clone();
+    let behind = |h: &mut Harness, tab: u64, command: &str, params: serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+        h.app.docs.background_mut().find(|slot| slot.tab == tab).unwrap().jobs.chat_jobs.held.push_back(req);
+        for _ in 0..10_000 {
+            h.app.drain_background_chat_jobs(&ctx);
+            h.app.poll_control_jobs(&ctx);
+            if let Ok(reply) = reply.try_recv() {
+                return reply;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no answer");
+    };
+    let shown = behind(&mut h, master, COMMAND, json!({"dry_run": true}));
+    assert_eq!(states(&shown), ["open_in_tab", "ready", "open_in_tab"], "{shown}");
+    let done = behind(&mut h, master, COMMAND, json!({"preview": shown["result"]["preview"]}));
+    assert_eq!(states(&done), ["open_in_tab", "saved", "open_in_tab"], "{done}");
+    written(&frame, &before[2], "8 mm");
+    // Two tabs have the shelf's file, until one of them is saved elsewhere.
+    for path in [&opened, &frame.display().to_string()] {
+        behind(&mut h, blank, "file.save_as", json!({"path": path}));
+    }
+    std::fs::write(&shelf, &before[1]).unwrap();
+    let shown = behind(&mut h, master, COMMAND, json!({"dry_run": true}));
+    assert_eq!(states(&shown)[0], "open_in_tab", "{shown}");
+    let names = h.app.session.open_designs.files();
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert!(names.contains(&opened), "{names:?}");
+    assert!(shown["result"]["files"][1]["reason"] == "not_as_read" && names.contains(&frame.display().to_string()), "{shown}");
+    assert_eq!((std::fs::read(&door).unwrap(), std::fs::read(&shelf).unwrap()), (door_now, before[1].clone()), "files in tabs are untouched");
+}
+
 /// A person's edit while the agent's command computes goes first; the agent's command is
 /// computed again for the design as it is and lands after it, never in between.
 #[test]

@@ -1834,6 +1834,43 @@ impl ComputedCommands {
 /// it is shown the command's id, its parameters and the session (read only), and returns `Ok` to
 /// let the command run or `Err(reason)` to refuse it.
 pub type CommandCheck = Arc<dyn Fn(&str, &Value, &Session) -> std::result::Result<(), String> + Send + Sync>;
+/// The design files open in a window's tabs: one list, shared by every session the window holds and every copy of one (headless: empty).
+/// Each tab with a file is in it, by the name the window opened or saved it by.
+#[derive(Clone, Default)]
+pub struct OpenDesigns {
+    list: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The session holding it is a copy of one ([`Session::scratch`]), from which no design file is written.
+    pub(crate) copy: bool,
+}
+
+impl OpenDesigns {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.list.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// In the order of their names.
+    pub fn files(&self) -> Vec<String> {
+        self.list().clone()
+    }
+
+    /// The tabs' files are now `names`, one for each tab.
+    pub fn set(&self, names: impl IntoIterator<Item = String>) {
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort();
+        *self.list() = names;
+    }
+
+    /// One tab's file is now `to`, where it was `from`.
+    pub fn moved(&self, from: Option<&str>, to: &str) {
+        let mut names = self.files();
+        if let Some(at) = names.iter().position(|name| Some(name.as_str()) == from) {
+            names.remove(at);
+        }
+        names.push(to.to_owned());
+        self.set(names);
+    }
+}
+
 /// Only redo owners relevant to a scratch's parent. Keys are fixed when the scratch
 /// is made; they do not grow as unrelated drawings are edited or history is evicted.
 type RedoWatch = std::collections::BTreeMap<Option<u64>, bool>;
@@ -1940,6 +1977,8 @@ pub struct Session {
     pub sketching_view: Option<u64>,
     /// Live host view identities; never restored from history or a worker snapshot.
     pub view_context: ViewContext,
+    /// The window's, not the design's: a copy and another design in this one's place keep it. Not saved.
+    pub open_designs: OpenDesigns,
     sketch_finish_events: std::collections::VecDeque<SketchFinishEvent>,
     /// The bill of materials views the running command numbered on purpose (a renumber, an item set):
     /// a drawing step's undo puts them back even when they had no numbers before
@@ -3555,6 +3594,7 @@ impl Session {
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
+            open_designs: Default::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
@@ -3810,7 +3850,9 @@ impl Session {
         let previous_doc = self.doc.clone();
         let hidden = self.visibility != fresh.visibility;
         let redo_watch = self.redo_watch.take();
+        let open_designs = std::mem::take(&mut self.open_designs);
         let old = std::mem::replace(self, fresh);
+        self.open_designs = open_designs;
         self.crash_journal = crash_journal;
         self.crash_compute = crash_compute;
         #[cfg(feature = "usage-stats")]
@@ -7574,7 +7616,7 @@ impl Session {
         // Export Each Part keeps its reply too, and an error that names the files written before the
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written {
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written && !spec.keeps_own_cancel {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -7612,6 +7654,7 @@ impl Session {
             Ok((mut v, live_edit))
                 if outermost
                     && spec.undoable
+                    && !spec.follows_no_links
                     && live_edit.is_none()
                     && self.replacements == replacements
                     && !Arc::ptr_eq(&self.doc, &before.doc)
@@ -7624,7 +7667,9 @@ impl Session {
         // Cancelled while the links followed, after the check above: no result either, and the
         // design goes back as it was.
         let r = match r {
-            Ok(_) if solidcraft_doc::progress::cancelled() && self.replacements == replacements => Err(EngineError::Cancelled(spec.id.to_string())),
+            Ok(_) if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !spec.keeps_own_cancel => {
+                Err(EngineError::Cancelled(spec.id.to_string()))
+            }
             r => r,
         };
         // Part numbers built from parameters follow them, in the same undo step (#26038).
@@ -7742,7 +7787,7 @@ impl Session {
                     // Another design opened, started or recovered is refreshed in full, however
                     // little it differs from the one before: the shortcut proves a session's own
                     // edit kept its model and joints valid, and a new session has had none.
-                    let render_only = self.replacements == replacements && self.render_only_change(&before);
+                    let render_only = self.replacements == replacements && (spec.follows_no_links || self.render_only_change(&before));
                     let display_only = !changed && hidden;
                     let previous_doc = before.doc.clone();
                     // One undo step per command: the outermost one saves it, for itself or for an
@@ -8435,6 +8480,7 @@ impl Session {
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
+            open_designs: OpenDesigns { copy: true, ..self.open_designs.clone() },
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
@@ -8751,6 +8797,7 @@ impl Session {
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
+            open_designs: OpenDesigns { copy: true, ..self.open_designs.clone() },
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,

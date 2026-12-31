@@ -112,6 +112,21 @@ pub struct LinkFacts {
     pub new_match: bool,
 }
 
+impl LinkFacts {
+    /// Every reason the link's bodies are not the ones its values make, in the one order they are shown in.
+    pub fn bodies_reasons(&self) -> impl Iterator<Item = BodiesReason> {
+        let reasons = [
+            (self.file == FileSeen::Missing).then_some(BodiesReason::FileMissing),
+            (self.file == FileSeen::Unchecked).then_some(BodiesReason::NotChecked),
+            (self.file == FileSeen::Changed).then_some(BodiesReason::FileChanged),
+            self.passes_other_values.as_ref().err().map(|why| BodiesReason::Expression(why.clone())),
+            (self.passes_other_values == Ok(true)).then_some(BodiesReason::OtherValues),
+            self.new_match.then_some(BodiesReason::NewMatch),
+        ];
+        reasons.into_iter().flatten()
+    }
+}
+
 /// Why a link's bodies are not the ones its values make: the link's "keeps its bodies" reasons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BodiesReason {
@@ -175,17 +190,9 @@ pub fn decide(link: &DesignLink, passes: bool, facts: &LinkFacts) -> LinkValues 
             ValueState::Unknown => unknown.push(name.clone()),
         }
     }
-    let reasons = [
-        (facts.file == FileSeen::Missing).then_some(BodiesReason::FileMissing),
-        (facts.file == FileSeen::Unchecked).then_some(BodiesReason::NotChecked),
-        (facts.file == FileSeen::Changed).then_some(BodiesReason::FileChanged),
-        facts.passes_other_values.as_ref().err().map(|why| BodiesReason::Expression(why.clone())),
-        (facts.passes_other_values == Ok(true)).then_some(BodiesReason::OtherValues),
-        facts.new_match.then_some(BodiesReason::NewMatch),
-    ];
     let outcome = if !passes {
         Outcome::NotAffected
-    } else if let Some(reason) = reasons.into_iter().flatten().next() {
+    } else if let Some(reason) = facts.bodies_reasons().next() {
         Outcome::BodiesOutOfDate(reason)
     } else if !differs.is_empty() {
         Outcome::Differs

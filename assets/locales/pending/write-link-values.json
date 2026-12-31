@@ -1,0 +1,10 @@
+{
+  "ar": { "cmd.component_write_link_values": "كتابة القيم إلى التصميم" },
+  "de": { "cmd.component_write_link_values": "Werte in Entwurf schreiben" },
+  "en": { "cmd.component_write_link_values": "Write Values to Design" },
+  "he": { "cmd.component_write_link_values": "כתיבת ערכים לתכנון" },
+  "ja": { "cmd.component_write_link_values": "設計に値を書き込む" },
+  "ko": { "cmd.component_write_link_values": "설계에 값 쓰기" },
+  "vi": { "cmd.component_write_link_values": "Ghi giá trị vào thiết kế" },
+  "zh": { "cmd.component_write_link_values": "将值写入设计" }
+}

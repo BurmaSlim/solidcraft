@@ -65,6 +65,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "component.write_link_values",
+            reason: "takes the component and its choices as parameters; it picks nothing in the viewport",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "canvas.check_dimensions",
             reason: "adds up the lengths a program gives it and changes nothing",
         })

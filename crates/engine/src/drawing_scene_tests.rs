@@ -9822,6 +9822,43 @@ fn sheet_fill_named_feature_source_change_updates_retention_without_drawing_hist
     assert_eq!(bytes(&restored.scene), bytes(&lost.scene));
 }
 
+/// A value written into a linked design (`component.write_link_values`) is an edit of that design like any other: what its drawing fills
+/// is saved as after an ordinary edit and save.
+#[test]
+fn a_linked_write_saves_a_sheet_fill_as_an_ordinary_edit_does() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-write-fill-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let [linked, alone] = ["linked.sc", "alone.sc"].map(|file| dir.join(file));
+    let (mut s, drawing, _, sketch, _) = w38d_scene_fixture();
+    s.doc_mut().set_param("Reach", "40 mm", Some("mm"), None).unwrap();
+    let mut owner = (**s.doc.drawing(drawing).unwrap()).clone();
+    for point in Arc::make_mut(&mut owner.sketches[0]).sketch.points.iter_mut().skip(1) {
+        point.exprs = Some(Box::new(solidcraft_sketch::PointExprs { x: Some(format!("Reach + {} mm", point.pos.x - 40.0)), y: None }));
+    }
+    s.doc_mut().put_drawing(Arc::new(owner));
+    let boundary = run(&mut s, "drawing.fill.profiles", json!({"sketch":ids::encode(sketch)}))["fill_profiles"]["boundaries"][0].clone();
+    let fill = w38d_create_fill(&mut s, sketch, &boundary, json!({"kind":"solid"}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "file.save", json!({"path": linked}));
+    run(&mut s, "file.save_as", json!({"path": alone}));
+    let region = |s: &Session| s.doc.drawing(drawing).unwrap().sheet_fill(fill).unwrap().last_region.clone();
+    let before = region(&s);
+    run(&mut s, "parameters.change", json!({"name": "Reach", "expression": "60 mm"}));
+    run(&mut s, "file.save", json!({}));
+    let mut master = Session::default();
+    run(&mut master, "component.insert_design", json!({"path": linked, "parameter_expressions": {"Reach": "60 mm"}}));
+    let shown = run(&mut master, "component.write_link_values", json!({"dry_run": true}));
+    let done = run(&mut master, "component.write_link_values", json!({"preview": shown["preview"]}));
+    assert_eq!(done["files"][0]["state"], "saved", "{done}");
+    let [linked, alone] = [linked, alone].map(|path| {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        region(&s)
+    });
+    assert!(linked == alone && linked != before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn sheet_fill_dots_are_physical_disks_and_unrepresentable_widths_refuse() {
     use solidcraft_doc::drawing::FillPaint;

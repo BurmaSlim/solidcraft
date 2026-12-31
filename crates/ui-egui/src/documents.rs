@@ -702,6 +702,7 @@ pub fn follow_file_rename(app: &mut SolveApp, old_path: &str, new_path: &str) {
     for slot in app.docs.background_mut() {
         slot.session.follow_file_rename(old_path, new_path);
     }
+    note_open_designs(app);
 }
 
 fn take_view(app: &mut SolveApp) -> DocView {
@@ -3157,6 +3158,7 @@ pub(crate) fn open_tab_behind_at(app: &mut SolveApp, mut session: Session, at: u
     slot.fit = true;
     slot.link_scope = app.docs.opening_scope.clone();
     app.docs.insert_slot(at, slot);
+    note_open_designs(app);
     Ok(())
 }
 
@@ -3202,6 +3204,7 @@ pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Resul
     let mut slot = DocSlot::new(session);
     slot.link_scope = app.docs.opening_scope.clone();
     app.docs.insert_slot(at, slot);
+    note_open_designs(app);
     crate::agent_chat::follow_new_tab(app, |app| switch(app, at));
     crate::history_folds::load(app);
     app.fit_view();
@@ -3277,6 +3280,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
     slot.session.replace_design(session);
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
+    note_open_designs(app);
     release_panels(app);
     true
 }
@@ -3298,6 +3302,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::sketch_attachment_ui::clear(app);
     crate::stand_up::clear_offer(app);
     app.session.replace_design(session);
+    note_open_designs(app);
     release_panels(app);
     forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
@@ -4059,6 +4064,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         // The remembered views stay where they are kept, the closed design's just added.
         let view_memory = std::mem::take(&mut app.docs.view_memory);
         app.docs = Documents { view_memory, last_closed: true, ..Documents::default() };
+        note_open_designs(app);
         if following {
             crate::agent_chat::rebind_turn_tab(app);
         }
@@ -4094,6 +4100,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     if app.docs.active > i {
         app.docs.active -= 1;
     }
+    note_open_designs(app);
     release_panels(app);
     // The rest of the tab is gone; only the design is left, as memory.
     if let Some(session) = closed {
@@ -4429,6 +4436,16 @@ pub(crate) fn session_by_uid_mut<'a>(app: &'a mut SolveApp, uid: u64, document_i
         Some((true, &mut app.session))
     } else {
         app.docs.background_mut().find(|slot| owns(&slot.session)).map(|slot| (false, &mut slot.session))
+    }
+}
+
+/// Bring the list of the files the tabs have open up to date, and give it to every tab's design (Write Values to Design leaves those files
+/// alone): called where the set of tabs or a tab's file changes.
+pub(crate) fn note_open_designs(app: &mut SolveApp) {
+    let list = app.session.open_designs.clone();
+    list.set(open_sessions(app).into_iter().filter_map(|s| s.path.clone()));
+    for slot in app.docs.slots.iter_mut().flatten() {
+        slot.session.open_designs = list.clone();
     }
 }
 

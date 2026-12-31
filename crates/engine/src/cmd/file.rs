@@ -3884,21 +3884,7 @@ fn write(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
-    // A path outside the agent's folders says so first, whatever its name.
-    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
-    if s.forms_prototype.is_some() {
-        return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
-    }
-    check_design_name(cmd, path)?;
-    // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
-    // rather than answered with the bare operating-system error of the write (#33816). A host's
-    // save (a browser's) writes nothing here: its folders are the host's own, not this disk's.
-    #[cfg(not(target_arch = "wasm32"))]
-    if !host_saving(s)
-        && let Some(folder) = missing_save_folder(path)
-    {
-        return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
-    }
+    path_checks(s, cmd, path)?;
     // Worked out once, for every part of the save.
     let own_file = s.saves_own_file(path);
     s.own_file_save = Some(own_file);
@@ -3920,7 +3906,6 @@ impl Drop for OwnFileSave<'_> {
         self.0.own_file_save = None;
     }
 }
-
 /// [`write`] once the path and the folder are fine and [`Session::own_file_save`] is set.
 #[allow(clippy::too_many_arguments)]
 fn write_design(
@@ -3936,6 +3921,66 @@ fn write_design(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
+    let (link_warning, expected) = save_checks(s, path, overwrite)?;
+    // Saving an unnamed or borrowed-named design to a new file names it after that file
+    // (not an undoable edit); a name the user chose is kept (#4907).
+    let renamed = saved_name(&s.doc.name, s.path.as_deref(), path, s.user_named).map(|stem| (s.doc.name.clone(), stem));
+    if let Some((from, to)) = &renamed {
+        rename_design(s, from, to);
+    }
+    // The design keeps the choice for its later saves; a save that fails leaves it as it was.
+    let kept = s.linked_bodies;
+    s.linked_bodies = linked_bodies.unwrap_or(kept);
+    // The save's own level, else the design's, else the default; a level given here is this
+    // save's alone, and nothing is shown or asked about it (#19988).
+    let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
+    let mut r =
+        solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key, expected));
+    if let (Ok(reply), Some(warning)) = (r.as_mut(), link_warning)
+        && let Some(reply) = reply.as_object_mut()
+    {
+        // Last among the warnings: the desktop shows the first other warning as an error.
+        match reply.entry("warnings").or_insert_with(|| Value::Array(Vec::new())) {
+            Value::Array(warnings) => warnings.push(Value::String(warning.clone())),
+            other => *other = Value::Array(vec![Value::String(warning.clone())]),
+        }
+        reply.insert("link_warning".into(), Value::String(warning));
+    }
+    if r.is_err() {
+        s.linked_bodies = kept;
+    }
+    if r.is_err()
+        && let Some((from, to)) = &renamed
+    {
+        rename_design(s, to, from);
+    }
+    r
+}
+
+/// What every save checks about its path before anything else: the agent's folders, an open Form, the file's name, and a folder that
+/// is gone.
+fn path_checks(s: &Session, cmd: &str, path: &str) -> Result<()> {
+    // A path outside the agent's folders says so first, whatever its name.
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
+    if s.forms_prototype.is_some() {
+        return Err(bad(cmd, "finish or cancel the active Form before saving the design"));
+    }
+    check_design_name(cmd, path)?;
+    // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
+    // rather than answered with the bare operating-system error of the write (#33816). A host's
+    // save (a browser's) writes nothing here: its folders are the host's own, not this disk's.
+    #[cfg(not(target_arch = "wasm32"))]
+    if !host_saving(s)
+        && let Some(folder) = missing_save_folder(path)
+    {
+        return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
+    }
+    Ok(())
+}
+
+/// What a save of `s` to `path` checks before it makes anything. It gives the warning of a link check that stopped at a limit, and the
+/// version of the design's own file the write may replace.
+fn save_checks(s: &mut Session, path: &str, overwrite: bool) -> Result<(Option<String>, Option<solidcraft_io::design_lock::FileStamp>)> {
     check_plugin_data_destination(s, path, true)?;
     // A move not captured yet isn't in the document a file holds: refuse, rather than write the
     // file without it and say nothing (#9736). The app asks the Capture Position question first.
@@ -3981,39 +4026,43 @@ fn write_design(
         let name = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
         link_warning = Some(solidcraft_ui_text::format_with_shared_english("document.link_check_incomplete", &[("name", name)]));
     }
-    // Saving an unnamed or borrowed-named design to a new file names it after that file
-    // (not an undoable edit); a name the user chose is kept (#4907).
-    let renamed = saved_name(&s.doc.name, s.path.as_deref(), path, s.user_named).map(|stem| (s.doc.name.clone(), stem));
-    if let Some((from, to)) = &renamed {
-        rename_design(s, from, to);
+    Ok((link_warning, expected))
+}
+
+/// The design in `bytes`, read from `path` after `disk` was stamped, opened as `doc.open` opens it: the document and the model both from
+/// these bytes (`cached`), or rebuilt from its features. For a design with no links of its own and no signature.
+pub(crate) fn opened_from_bytes(
+    path: &str,
+    bytes: &[u8],
+    disk: Option<solidcraft_io::design_lock::FileStamp>,
+    validation: solidcraft_kernel::Validation,
+    cached: bool,
+) -> Result<Session> {
+    let (mut doc, model) = super::component_link::read_document(std::path::Path::new(path), bytes, true)?;
+    if let Some(stem) = default_name_for(&doc.name, path) {
+        doc.name = stem;
     }
-    // The design keeps the choice for its later saves; a save that fails leaves it as it was.
-    let kept = s.linked_bodies;
-    s.linked_bodies = linked_bodies.unwrap_or(kept);
-    // The save's own level, else the design's, else the default; a level given here is this
-    // save's alone, and nothing is shown or asked about it (#19988).
-    let level = solidcraft_io::saved_model_level(cache_level, s.doc.metadata.cache_level(), None);
-    let mut r =
-        solidcraft_io::with_saved_model_level(Some(level), || write_file(s, path, format, compression, preview, cache, sign, signing_key, expected));
-    if let (Ok(reply), Some(warning)) = (r.as_mut(), link_warning)
-        && let Some(reply) = reply.as_object_mut()
-    {
-        // Last among the warnings: the desktop shows the first other warning as an error.
-        match reply.entry("warnings").or_insert_with(|| Value::Array(Vec::new())) {
-            Value::Array(warnings) => warnings.push(Value::String(warning.clone())),
-            other => *other = Value::Array(vec![Value::String(warning.clone())]),
-        }
-        reply.insert("link_warning".into(), Value::String(warning));
-    }
-    if r.is_err() {
-        s.linked_bodies = kept;
-    }
-    if r.is_err()
-        && let Some((from, to)) = &renamed
-    {
-        rename_design(s, to, from);
-    }
-    r
+    super::component_link::resolve_design_links(&mut doc, Some(path));
+    let mut s = Session::opened_validating(doc, model.as_ref().filter(|_| cached), validation).located_with(Some(path), None);
+    s.disk = disk;
+    Ok(s)
+}
+
+/// The bytes `file.save` would write for `s` to `path`, in the format the file has and at the level its save uses, made before anything
+/// is written ([`save_prepared`] writes them).
+pub(crate) fn save_bytes(s: &mut Session, path: &str, container: bool) -> Result<Encoded> {
+    let level = solidcraft_io::saved_model_level(None, s.doc.metadata.cache_level(), None);
+    let format = if container { "container" } else { "json" };
+    solidcraft_io::with_saved_model_level(Some(level), || encode(s, path, format, solidcraft_io::DesignCompression::Fast, false, true, false, None))
+}
+
+/// Write `encoded` ([`save_bytes`]) as `file.save` writes, with its checks at the point it checks them: the agent's folders, a file opened
+/// read-only, or changed on disk since it was read, is not replaced, and the version replaced is kept as `<file>.bak`.
+pub(crate) fn save_prepared(s: &mut Session, path: &str, container: bool, encoded: Encoded) -> Result<Value> {
+    path_checks(s, "file.save", path)?;
+    let (_, expected) = save_checks(s, path, false)?;
+    let level = solidcraft_io::saved_model_level(None, s.doc.metadata.cache_level(), None);
+    solidcraft_io::with_saved_model_level(Some(level), || publish(s, path, if container { "container" } else { "json" }, encoded, expected))
 }
 
 fn write_file(
@@ -4243,6 +4292,30 @@ fn write_bytes(
     signing_key: Option<&str>,
     expected: Option<solidcraft_io::design_lock::FileStamp>,
 ) -> Result<Value> {
+    let encoded = encode(s, path, format, compression, preview, cache, sign, signing_key)?;
+    publish(s, path, format, encoded, expected)
+}
+
+/// What a save writes, made before anything is written: the bytes, and what it says about them.
+pub(crate) struct Encoded {
+    pub(crate) bytes: Vec<u8>,
+    notes: Vec<String>,
+    signature: Option<SignedSave>,
+    skip_reason: Option<&'static str>,
+    cache: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    s: &mut Session,
+    path: &str,
+    format: &str,
+    compression: solidcraft_io::DesignCompression,
+    preview: bool,
+    cache: bool,
+    sign: bool,
+    signing_key: Option<&str>,
+) -> Result<Encoded> {
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
     let mut notes: Vec<String> = s.settle_recheck(true);
@@ -4318,6 +4391,12 @@ fn write_bytes(
     if !s.linked_bodies {
         notes.extend(super::component_link::kept_linked_bodies(s));
     }
+    Ok(Encoded { bytes, notes, signature, skip_reason, cache })
+}
+
+/// Write `encoded` to `path`, as a save does once its bytes are made.
+fn publish(s: &mut Session, path: &str, format: &str, encoded: Encoded, expected: Option<solidcraft_io::design_lock::FileStamp>) -> Result<Value> {
+    let Encoded { bytes, mut notes, signature, skip_reason, cache } = encoded;
     // Cancelled while the design was being prepared (a watched save): nothing is written.
     if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
         return Err(EngineError::Other(format!("{path}: save cancelled")));

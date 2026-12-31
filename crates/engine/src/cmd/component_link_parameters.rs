@@ -109,7 +109,7 @@ pub(crate) fn take_drive_report() -> (Vec<String>, Vec<String>) {
 /// Runs `f`, a linked design's own value edit, with this thread's report set aside: the edit
 /// reports its own links only, and the edit that runs it keeps what it had noted. Without this,
 /// the linked design's `parameters.change` would take the outer edit's report as its own.
-fn with_own_report<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn with_own_report<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(Option<(Vec<String>, Vec<String>)>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -182,7 +182,7 @@ pub(crate) fn forget_kept() {
 
 /// Runs `f`, a linked design's own value edit, and gives back with its result the links it
 /// kept ([`note_kept`]); what the edit around it noted is left as it was.
-fn collect_kept<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+pub(super) fn collect_kept<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let outer = KEPT.with(|k| std::mem::take(&mut *k.borrow_mut()));
     let out = f();
     let kept = KEPT.with(|k| std::mem::replace(&mut *k.borrow_mut(), outer));
@@ -289,7 +289,11 @@ impl Drop for Nested {
 
 /// The design in `bytes` (the file at `file`), and with `geometry` the geometry it was saved
 /// with (left unread otherwise).
-pub(super) fn read_document(file: &Path, bytes: &[u8], geometry: bool) -> Result<(solidcraft_doc::Document, Option<solidcraft_doc::SavedModel>)> {
+pub(in crate::cmd) fn read_document(
+    file: &Path,
+    bytes: &[u8],
+    geometry: bool,
+) -> Result<(solidcraft_doc::Document, Option<solidcraft_doc::SavedModel>)> {
     let shown = file.display().to_string();
     let fail = |e: solidcraft_io::IoError| EngineError::Other(format!("{shown}: {e}"));
     if solidcraft_io::is_design_container(bytes) {
@@ -302,7 +306,7 @@ pub(super) fn read_document(file: &Path, bytes: &[u8], geometry: bool) -> Result
 }
 
 /// Whether `param` is one a link can set: a number user parameter.
-fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::Param) -> bool {
+pub(super) fn settable(doc: &solidcraft_doc::Document, param: &solidcraft_doc::Param) -> bool {
     !param.model && !solidcraft_doc::text_params::is_text_unit(&param.unit) && doc.text_param(&param.name).is_none()
 }
 
@@ -827,6 +831,22 @@ fn drive_links_here(s: &mut Session) -> Result<HeldReads> {
     Ok(held)
 }
 
+/// Whether the next command's follow-up would drive the design's links: some link drives and what they are driven from is not what they
+/// last followed (a design just opened, or one whose edit was undone, has a drive waiting).
+pub(super) fn drive_waiting(s: &Session) -> bool {
+    s.doc.links.values().any(drives) && s.links_reconciled != Some(link_inputs(&s.doc))
+}
+
+/// Run `f`, which changes only what links record of their files (a command that `follows_no_links`): a design with no drive waiting
+/// before it has none after it, although the records are among the drive's inputs; a drive already waiting stays waiting.
+pub(super) fn without_drive<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> T) -> T {
+    let waiting = drive_waiting(s);
+    let out = f(s);
+    // Waiting is not told by what it last followed: the records may come to be as they were then.
+    s.links_reconciled = (!waiting).then(|| link_inputs(&s.doc));
+    out
+}
+
 /// A plugin's run is taken in: its links stand as the plugin's own scope left them. Each edit it
 /// made followed inside that scope (`plugin::SolidCraftHost::run_command`); a design it opened or
 /// replaced keeps the bodies it was saved with, as a link whose file the plugin may not read
@@ -847,7 +867,7 @@ pub(crate) fn mark_links_reconciled(s: &mut Session) {
 /// doesn't carry them (`parameters.add`, `parameters.delete`; `parameters.change` takes its own).
 pub(crate) fn follow_command(s: &mut Session) -> Result<(Vec<String>, Vec<String>)> {
     let (mut linked, mut warnings) = take_drive_report();
-    if !s.doc.links.values().any(drives) || s.links_reconciled == Some(link_inputs(&s.doc)) {
+    if !drive_waiting(s) {
         return Ok((linked, warnings));
     }
     forget_kept();

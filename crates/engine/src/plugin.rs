@@ -1390,6 +1390,11 @@ impl PluginHost for SolidCraftHost {
             .collect()
     }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
+        // It writes design files, which a plugin's run has no rules for yet.
+        if name == "component.write_link_values" {
+            let reason = "a plugin can't write values into linked designs: run Write Values to Design in SolidCraft";
+            return Err(HostError::CommandFailed { command: name.into(), reason: reason.into() });
+        }
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {

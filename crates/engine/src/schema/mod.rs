@@ -79,6 +79,7 @@ pub mod clearance;
 pub mod compare;
 pub mod component;
 pub mod component_link;
+pub mod component_write_values;
 pub mod config;
 pub mod construct;
 pub mod control_net;

@@ -3377,6 +3377,9 @@ fn execute_background(
                 bg.revoked_plugins.push(pid.to_owned());
             }
             if matches!(id, "file.save" | "file.save_as") {
+                if let Some(path) = &session.path {
+                    session.open_designs.moved(saved_from.as_deref(), path);
+                }
                 let disk = session.disk.as_ref().map(|d| json!({"len": d.len, "modified_ns": d.modified_ns.map(|n| n.to_string())}));
                 bg.saved_events.push(BackgroundSavedEvent {
                     document_id: session.document_id.clone(),

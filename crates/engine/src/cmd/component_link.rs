@@ -61,7 +61,10 @@ pub(super) mod robot_links;
 
 #[path = "component_link_parameters.rs"]
 mod parameters;
+#[path = "component_write_values.rs"]
+mod write_values;
 pub use parameters::link_facts;
+pub(super) use parameters::read_document;
 pub(crate) use parameters::{drive_links, follow_command, forget_kept, mark_links_reconciled, reading_links_in, take_drive_report};
 
 #[cfg(test)]
@@ -95,6 +98,7 @@ const REPLACE_WITH_LINK_CONTRACT: TypedContract<ReplaceWithLinkParams> = TypedCo
 const LINKS_CONTRACT: TypedContract<LinksParams> = TypedContract::new();
 const LINK_MODE_CONTRACT: TypedContract<LinkModeParams> = TypedContract::new();
 const LINK_PARAMETERS_CONTRACT: TypedContract<LinkParametersParams> = TypedContract::new();
+const WRITE_VALUES_CONTRACT: TypedContract<crate::schema::component_write_values::WriteLinkValuesParams> = TypedContract::new();
 const DESIGN_PARAMETERS_CONTRACT: TypedContract<DesignParametersParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -229,6 +233,22 @@ pub static COMMANDS: &[CommandSpec] = &[
          and its placements become placements of the linked component; refused when its bodies are not the same as the link's; returns \
          component, name, replaced and warnings",
     ),
+    CommandSpec::new("component.write_link_values", "Write Values to Design", crate::checked!("component.write_link_values", write_values::write_values))
+        .icon("save")
+        .doc_only()
+        .keeps_own_cancel()
+        .follows_no_links()
+        .contract(&WRITE_VALUES_CONTRACT)
+        .output(output_schema_for::<crate::schema::component_write_values::WriteLinkValuesResult>)
+        .params(
+            "component?: id or name of a linked component (only its file; every placement of that file still counts); files?: [paths]; \
+             dry_run?: bool — works out each file this design links directly and passes values to: ready (its values change, as old → new), \
+             unchanged, or left_out with the first reason in a fixed order; returns preview, a token; preview: that token, with the same \
+             component and files — saves each ready file as file.save does (its previous version kept as <file>.bak) and records the read \
+             in this design's links, one undo step; Undo does not take a file back; a token that no longer matches writes nothing and \
+             returns the new preview (committed: false) → preview, committed, files [{path, placements, state, changes, reason, detail, \
+             backup}]",
+        ),
     CommandSpec::new("component.link_parameters", "Link Parameters", crate::checked!("component.link_parameters", parameters::link_parameters))
         .icon("chain")
         .contract(&LINK_PARAMETERS_CONTRACT)
@@ -2679,7 +2699,6 @@ impl FileDigests {
 }
 
 /// The digest a link that reads these `bytes` of a design now keeps.
-#[cfg(test)]
 fn digest_kept(bytes: &[u8]) -> String {
     FileDigests::of(bytes, false).current().to_string()
 }

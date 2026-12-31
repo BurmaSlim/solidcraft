@@ -753,6 +753,12 @@ pub struct CommandSpec {
     pub selection: Option<FromSelection>,
     /// The part of the design it works on: the model unless it says otherwise.
     pub part: Part,
+    /// It stops on Cancel itself and says how far it got: [`Session::execute`] keeps its result and its edit (the files it already wrote
+    /// stay written), instead of answering `Cancelled` and putting the design back.
+    pub keeps_own_cancel: bool,
+    /// It changes only what links record of the files they read: no link drive follows it ([`Session::execute`] skips
+    /// `follow_links`), and it leaves a drive waiting or not waiting as it found it.
+    pub follows_no_links: bool,
 }
 
 impl CommandSpec {
@@ -777,6 +783,8 @@ impl CommandSpec {
             output: None,
             selection: None,
             part: Part::Model,
+            keeps_own_cancel: false,
+            follows_no_links: false,
         }
     }
     /// This registered operation starts a new edit and commits any open sketch first.
@@ -852,6 +860,14 @@ impl CommandSpec {
     /// Explicitly reviewed to leave the design and authoring state unchanged.
     pub const fn read_only(mut self) -> Self {
         self.effect = craft_plugin::Effect::Read;
+        self
+    }
+    pub const fn keeps_own_cancel(mut self) -> Self {
+        self.keeps_own_cancel = true;
+        self
+    }
+    pub const fn follows_no_links(mut self) -> Self {
+        self.follows_no_links = true;
         self
     }
     pub const fn noundo(mut self) -> Self {

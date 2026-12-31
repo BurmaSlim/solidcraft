@@ -2971,6 +2971,37 @@ mod native {
             assert_eq!(solidcraft_io::vfs::current_scope(), None);
         }
     }
+    /// A plugin's run has Write Values to Design refused, preview and write, whatever the plugin was granted: no file is touched.
+    #[test]
+    fn a_plugin_run_does_not_write_link_values() {
+        let f = Fixture::new("call $box");
+        let door = f.0.join("door.sc");
+        let mut part = Session::default();
+        part.execute("parameters.add", &json!({"name":"h","expression":"5 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length":10,"width":20,"height":"h","body_name":"Box"})).unwrap();
+        part.execute("file.save", &json!({"path":door})).unwrap();
+        std::fs::write(solidcraft_io::backup_path(&door), b"old").unwrap();
+        let mut s = Session::default();
+        s.execute("component.insert_design", &json!({"path":door,"name":"Door","parameter_expressions":{"h":"7 mm"}})).unwrap();
+        let token = s.execute("component.write_link_values", &json!({"dry_run":true})).unwrap()["preview"].clone();
+        let folders = vec![FileGrant { name: "designs".into(), folder: f.0.clone(), read: true, write: true }];
+        s.plugin_state.file_grants.clone_from(&folders);
+        let before = (std::fs::read(&door).unwrap(), s.doc.to_json());
+        for params in [json!({"dry_run":true}), json!({"preview":token})] {
+            std::fs::write(f.0.join("sample/plugin.wasm"), commands_component(&[("component.write_link_values", params.to_string())])).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!(["component.write_link_values"]);
+            m["runtime"]["permissions"] = json!({"command_groups":["file"],"files":[{"name":"designs","read":true,"write":true}]});
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+            let package_hash = Some(read_package(&f.path()).unwrap().approval);
+            let command_groups = BTreeSet::from(["file".to_string()]);
+            s.plugin_state.grants.insert("sample".into(), Grants { package_hash, command_groups, folders: folders.clone(), ..Default::default() });
+            let refused = f.run(&mut s).unwrap_err().to_string();
+            assert!(refused.contains("a plugin can't write values into linked designs"), "{params}: {refused}");
+            assert_eq!((std::fs::read(&door).unwrap(), s.doc.to_json()), before, "{params}");
+            assert_eq!(std::fs::read(solidcraft_io::backup_path(&door)).unwrap(), b"old");
+        }
+    }
     /// A design a plugin opens whose link wants other values than it was saved with (its file was
     /// gone when they changed) is not driven once the plugin is done: `plugin.run`'s follow-up
     /// would read the linked file, outside the plugin's grants, with the caller's authority

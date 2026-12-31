@@ -568,6 +568,7 @@ fn finish_host(app: &mut SolveApp, save: HostSaving, result: Result<(), String>)
         }
         value
     });
+    crate::documents::note_open_designs(app);
     if active || result.is_err() {
         app.finish_host_command(command, &result);
         offer_container(app, &result);
@@ -645,6 +646,8 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
                     } else {
                         background_saved_path = adopt_off_screen(app, command, &copy);
                     }
+                    // A save can change a tab's file (Save As), so the list of the files the tabs have open is brought up to date.
+                    crate::documents::note_open_designs(app);
                     // The design file is written: Also save as STL, 3MF and STEP go on a worker.
                     crate::also_export::after_save(app, copy, None);
                     (Ok(v), false)
@@ -856,6 +859,8 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
 }
 
 fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previous_path: Option<String>) -> Option<String> {
+    // Each Save All target has adopted its saved copy by now: a tab's file may have changed.
+    crate::documents::note_open_designs(app);
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let label = crate::agent_label::name_in(language, "file.save");
     let echo = tr!(language, "ui.command_done", command = &label);

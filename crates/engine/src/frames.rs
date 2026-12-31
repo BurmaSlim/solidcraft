@@ -1677,6 +1677,29 @@ impl Drop for Nested {
     }
 }
 
+/// Run `f`, whose commands edit a design of their own, as if no command ran around it: each is an outermost one, finished as such. What
+/// the enclosing command keeps here is as it was afterwards, also when `f` panics.
+pub(crate) fn apart<T>(f: impl FnOnce() -> T) -> T {
+    struct Kept(u32, bool, bool, Vec<Pick>, bool);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            DEPTH.with(|d| d.set(self.0));
+            MAPPED.with(|m| m.set(self.1));
+            OUTER_MOVE.with(|m| m.set(self.2));
+            PICKS.with(|p| p.replace(std::mem::take(&mut self.3)));
+            INNER_UNDOABLE.with(|c| c.set(self.4));
+        }
+    }
+    let _kept = Kept(
+        DEPTH.with(|d| d.replace(0)),
+        MAPPED.with(std::cell::Cell::get),
+        OUTER_MOVE.with(std::cell::Cell::get),
+        PICKS.with(|p| p.take()),
+        inner_undoable(),
+    );
+    f()
+}
+
 /// The plural picks of a new or redefined Thread, before world coordinates are mapped.
 fn grouped_thread_faces<'a>(id: &str, params: &'a Value) -> Option<&'a [Value]> {
     let params = match id {

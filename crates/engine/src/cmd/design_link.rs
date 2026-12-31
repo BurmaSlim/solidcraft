@@ -114,6 +114,17 @@ pub(super) fn link_target(file: &Path) -> PathBuf {
     parent_dir(file).zip(file.file_name()).map(|(dir, name)| dir.join(name)).unwrap_or_else(|| absolute(file))
 }
 
+/// A resolved path as one text to compare by: Windows' verbatim forms (`\\?\C:\…`, `\\?\UNC\server\share\…`) as the ordinary ones
+/// (`C:\…`, `\\server\share\…`), which a name never has and a real path does. For comparing only, never for opening.
+pub(super) fn compared(p: &Path) -> String {
+    let text = p.to_string_lossy();
+    match (text.strip_prefix(r"\\?\UNC\"), text.strip_prefix(r"\\?\")) {
+        (Some(share), _) => format!(r"\\{share}"),
+        (None, Some(rest)) => rest.to_owned(),
+        (None, None) => text.into_owned(),
+    }
+}
+
 /// Whether two [`link_target`]s are one link target: the same path, or names that differ only as a
 /// disk that ignores case and Unicode form takes them to differ (macOS, Windows), in one folder, that
 /// the disk says are one file. Neither may be a symlink: a link target keeps those distinct. Only
@@ -357,15 +368,19 @@ pub(crate) fn map_paths(design: &mut Cow<'_, Document>, map: impl Fn(&str) -> St
     }
 }
 
-/// Each whole file a link path of `doc`, a design saved at `from`, names, once, in the order first
-/// named: its component links', then its drawings' sources'. The read-only side of [`map_paths`].
-#[cfg_attr(not(test), expect(dead_code, reason = "a design pack (#9857) lists the files it packs here"))]
-pub(crate) fn linked_files(doc: &Document, from: Option<&str>) -> Vec<PathBuf> {
+/// Each link path of `doc` as it keeps it: its component links', then its drawings' sources'. The
+/// read-only side of [`map_paths`].
+pub(crate) fn link_paths(doc: &Document) -> impl Iterator<Item = &str> {
     // A link to a design that came from the session names no file: it is not a file to pack.
     let links = doc.links.values().map(|link| link.path.as_str()).filter(|path| !path.is_empty());
-    let sources = doc.drawings.iter().flat_map(|d| d.sources.iter().filter_map(|source| source.path.as_deref()));
+    links.chain(doc.drawings.iter().flat_map(|d| d.sources.iter().filter_map(|source| source.path.as_deref())))
+}
+
+/// Each whole file a link path ([`link_paths`]) of `doc`, a design saved at `from`, names, once, in
+/// the order first named.
+pub(crate) fn linked_files(doc: &Document, from: Option<&str>) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
-    links.chain(sources).map(|path| absolute(&resolve(from, path))).filter(|file| seen.insert(file.clone())).collect()
+    link_paths(doc).map(|path| absolute(&resolve(from, path))).filter(|file| seen.insert(file.clone())).collect()
 }
 
 /// A design's component links and drawings after a map of its link paths, each `None` when none of
