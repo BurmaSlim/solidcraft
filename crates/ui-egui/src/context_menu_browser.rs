@@ -42,6 +42,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::linked_source::start_with(app, component, None, true);
             }
         }
+        "ui.writeLinkValues" => crate::write_link_values_dialog::open(app, id_of(p, "component")),
         "ui.linkParameters" => {
             if let Some(component) = id_of(p, "component") {
                 crate::link_parameters_dialog::open_link(app, component);

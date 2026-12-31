@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{FileFacts, PlacementFacts, Prepared, Request, decide, prepare, publish};
+use super::{Caller, FileFacts, PlacementFacts, Plan, Prepared, Request, decide, prepare, publish};
 use crate::Session;
 use crate::schema::component_write_values::{WriteReason, WriteState};
 
@@ -326,6 +326,43 @@ fn write_shown(s: &mut Session, mut p: Value, shown: &Value) -> Value {
 fn write(s: &mut Session, p: Value) -> Value {
     let shown = preview(s, p.clone());
     write_shown(s, p, &shown)
+}
+
+/// The plan of a preview as the window makes it: on another thread, on a copy at this design's path. It is this design's.
+fn planned(s: &Session, p: &Value) -> Plan {
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    let (asked, caller) = (p.clone(), Caller::current());
+    let (reply, plan) = std::thread::spawn(move || copy.preview_link_values(&caller, &asked)).join().unwrap().unwrap();
+    let plan = plan.unwrap();
+    assert!(reply["preview"] == plan.token && plan.is_current(s), "made on a copy, it fits the design: {reply}");
+    plan
+}
+
+/// Whether this is the process test `name` has to itself, which it is run in: an offered plan is compared with process-wide preferences,
+/// which other tests change.
+fn alone(name: &str) -> bool {
+    const ALONE: &str = "SOLIDCRAFT_WRITE_VALUES_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let name = std::format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let out = child.args(["--exact", &name, "--nocapture"]).env(ALONE, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+    false
+}
+
+/// [`preview`] and, `offered`, its plan, offered to the write that follows.
+fn shown(s: &mut Session, offered: bool) -> Value {
+    let shown = preview(s, json!({}));
+    if offered {
+        let plan = planned(s, &json!({}));
+        assert_eq!(shown["preview"], plan.token, "the dry run's token");
+        s.offer_link_values(plan);
+    }
+    shown
 }
 
 fn states(reply: &Value) -> Vec<&str> {
@@ -681,11 +718,61 @@ fn files(dir: &Path, made: &[Made], kind: usize) -> (Session, Vec<PathBuf>) {
     (s, paths)
 }
 
+/// `case` run on the files of `plan` without and with an offered plan, each time from the same files: both give the same replies, the same
+/// designs in the files, the same backups and the same link records.
+fn both_ways(dir: &Path, plan: &[Made], kind: usize, case: &dyn Fn(&mut Session, &[PathBuf], bool) -> Value) {
+    let (_, paths) = files(dir, plan, kind);
+    let fixture: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).map(|p| (std::fs::read(&p).unwrap(), p)).collect();
+    let before = opened(&dir.join("master.sc")).doc.links.clone();
+    let run = |offered: bool| {
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        for (bytes, path) in &fixture {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let mut s = opened(&dir.join("master.sc"));
+        // Each opening of a file gives its design a token of its own, which the preview's binds.
+        (s.document_id, s.design_revision) = ("the same design".into(), "as opened".into());
+        let done = case(&mut s, &paths, offered);
+        assert!(s.offered_link_values.is_none(), "nothing stays offered");
+        let mut records = s.doc.links.clone();
+        let rows = |done: &Value| done["files"].as_array().cloned().unwrap_or_default().into_iter();
+        let saved_here = |path: &Path| rows(&done).any(|row| row["state"] == "saved" && row["path"].as_str().is_some_and(|p| Path::new(p) == path));
+        // Both digests of a placement whose file this run saved are of the bytes on the disk, which are this run's own; every other
+        // placement's record is the one it had before, whatever happened to the other files.
+        for (key, record) in records.iter_mut() {
+            match paths.iter().find(|p| Path::new(&record.path).file_name() == p.file_name()).filter(|p| saved_here(p)) {
+                Some(path) => {
+                    let ours = |field: &mut Option<String>| field.replace("this run's".into());
+                    let read = Some(digest(path));
+                    assert_eq!((ours(&mut record.file_sha256), ours(&mut record.parameter_source_sha256)), (read.clone(), read), "{done}");
+                }
+                None => assert_eq!(Some(&*record), before.get(key), "an unwritten placement's record is as it was: {done}"),
+            }
+        }
+        let mut saved = Vec::new();
+        for (path, [file, backup]) in paths.iter().zip(disk(&paths)) {
+            let read = file.as_ref().unwrap();
+            // The bytes hold how long each feature took to rebuild.
+            let design = super::content(read, true).unwrap_or_else(|_| digest(path));
+            saved.push((design, backup, file.as_ref() == fixture.iter().find_map(|(b, p)| (p == path).then_some(b))));
+        }
+        (done, saved, records)
+    };
+    let [without, with] = [false, true].map(run);
+    assert_eq!(without.0, with.0, "{plan:?}: the same reply");
+    assert_eq!((without.1, without.2), (with.1, with.2), "{plan:?}: the same files, backups and records: {}", with.0);
+}
+
 /// Real files, one to three: with a matching preview each ends as previewed; one changed after the preview gets nothing written to any
 /// file; one whose save fails is `failed` and the others are saved; Cancel as publishing starts writes nothing and says so; Cancel at each
-/// file leaves it and the rest unwritten, with the model as it was. Checked by the files and their backups.
+/// file leaves it and the rest unwritten, with the model as it was. Checked by the files and their backups, each without and with an
+/// offered plan.
 #[test]
 fn writing_real_files_ends_each_as_previewed_failed_or_cancelled_and_nothing_on_a_stale_preview() {
+    if !alone("writing_real_files_ends_each_as_previewed_failed_or_cancelled_and_nothing_on_a_stale_preview") {
+        return;
+    }
     use solidcraft_doc::progress::{Progress, watch};
     let plans: [&[Made]; 4] = [
         &[Made::Ready],
@@ -700,68 +787,311 @@ fn writing_real_files_ends_each_as_previewed_failed_or_cancelled_and_nothing_on_
             Made::Stopped => "left_out",
         };
         let ready: Vec<usize> = (0..plan.len()).filter(|&i| plan[i] == Made::Ready).collect();
-        let (mut s, paths) = files(&folder(&format!("gen-{n}")), plan, n);
-        let before = disk(&paths);
-        let shown = preview(&mut s, json!({}));
-        assert_eq!(states(&shown), plan.iter().map(|m| expect(m, "ready")).collect::<Vec<_>>(), "{shown}");
-        let done = write_shown(&mut s, json!({}), &shown);
-        assert_eq!(states(&done), plan.iter().map(|m| expect(m, "saved")).collect::<Vec<_>>(), "{done}");
-        for (i, ([bytes, bak], was)) in disk(&paths).into_iter().zip(&before).enumerate() {
-            match ready.contains(&i) {
-                true => assert!(bytes != was[0] && bak == was[0], "{plan:?} {i}: written, its previous version the backup"),
-                false => assert_eq!([bytes, bak], *was, "{plan:?} {i}: untouched"),
+        let all = |state: &'static str| plan.iter().map(|m| expect(m, state)).collect::<Vec<_>>();
+        both_ways(&folder(&format!("gen-{n}")), plan, n, &|s, paths, offered| {
+            let before = disk(paths);
+            let seen = shown(s, offered);
+            assert_eq!(states(&seen), all("ready"), "{seen}");
+            let done = write_shown(s, json!({}), &seen);
+            for &i in &ready {
+                let name = paths[i].file_name().unwrap().to_str().unwrap();
+                assert_eq!(link(s, name).file_sha256, Some(digest(&paths[i])), "recorded");
             }
-        }
+            assert_eq!(states(&done), all("saved"), "{done}");
+            for (i, ([bytes, bak], was)) in disk(paths).into_iter().zip(&before).enumerate() {
+                match ready.contains(&i) {
+                    true => assert!(bytes != was[0] && bak == was[0], "{plan:?} {i}: written, its previous version the backup"),
+                    false => assert_eq!([bytes, bak], *was, "{plan:?} {i}: untouched"),
+                }
+            }
+            done
+        });
         // Each file changed on disk after the preview: nothing is written to any.
         for t in 0..plan.len() {
-            let (mut s, paths) = files(&folder(&format!("gen-{n}-stale-{t}")), plan, n);
-            let shown = preview(&mut s, json!({}));
-            std::fs::write(&paths[t], [std::fs::read(&paths[t]).unwrap(), b" ".to_vec()].concat()).unwrap();
-            let before = disk(&paths);
-            let done = write_shown(&mut s, json!({}), &shown);
-            assert_eq!((&done["committed"], disk(&paths)), (&json!(false), before), "{plan:?} {t}: nothing written");
-            assert_eq!(done["preview"], preview(&mut s, json!({}))["preview"], "the new preview");
+            both_ways(&folder(&format!("gen-{n}-stale-{t}")), plan, n, &|s, paths, offered| {
+                let seen = shown(s, offered);
+                std::fs::write(&paths[t], [std::fs::read(&paths[t]).unwrap(), b" ".to_vec()].concat()).unwrap();
+                let before = disk(paths);
+                let done = write_shown(s, json!({}), &seen);
+                assert_eq!((&done["committed"], disk(paths)), (&json!(false), before), "{plan:?} {t}: nothing written");
+                assert_eq!(done["preview"], preview(s, json!({}))["preview"], "the new preview");
+                done
+            });
         }
         // Each ready file's save fails (a folder where its backup goes): it fails alone.
         for &t in &ready {
-            let (mut s, paths) = files(&folder(&format!("gen-{n}-fail-{t}")), plan, n);
-            std::fs::remove_file(backup(&paths[t])).unwrap();
-            std::fs::create_dir_all(backup(&paths[t]).join("in the way")).unwrap();
-            let before = disk(&paths);
-            let done = write(&mut s, json!({}));
-            let expected: Vec<_> = plan.iter().enumerate().map(|(i, m)| if i == t { "failed" } else { expect(m, "saved") }).collect();
-            assert_eq!(states(&done), expected, "{done}");
-            assert!((0..plan.len()).all(|i| (disk(&paths)[i] == before[i]) == (i == t || plan[i] != Made::Ready)), "{plan:?} {t}");
+            both_ways(&folder(&format!("gen-{n}-fail-{t}")), plan, n, &|s, paths, offered| {
+                std::fs::remove_file(backup(&paths[t])).unwrap();
+                std::fs::create_dir_all(backup(&paths[t]).join("in the way")).unwrap();
+                let before = disk(paths);
+                let seen = shown(s, offered);
+                let done = write_shown(s, json!({}), &seen);
+                let expected: Vec<_> = plan.iter().enumerate().map(|(i, m)| if i == t { "failed" } else { expect(m, "saved") }).collect();
+                assert_eq!(states(&done), expected, "{done}");
+                assert!((0..plan.len()).all(|i| (disk(paths)[i] == before[i]) == (i == t || plan[i] != Made::Ready)), "{plan:?} {t}");
+                done
+            });
         }
         // Cancel as publishing starts: nothing is written, and the reply says so.
-        let (mut s, paths) = files(&folder(&format!("gen-{n}-start")), plan, n);
-        let shown = preview(&mut s, json!({}));
-        let (before, doc, steps) = (disk(&paths), s.doc.clone(), s.undo.len());
-        super::CANCEL_AT.with(|c| c.set(Some(0)));
-        let done = watch(Arc::new(Progress::default()), || write_shown(&mut s, json!({}), &shown));
-        super::CANCEL_AT.with(|c| c.set(None));
-        assert_eq!((&done["committed"], &done["files"], &done["preview"]), (&json!(false), &json!([]), &Value::Null), "{done}");
-        assert_eq!(done["reason"], "cancelled before anything was written");
-        assert!(disk(&paths) == before && Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == steps, "{plan:?}");
+        both_ways(&folder(&format!("gen-{n}-start")), plan, n, &|s, paths, offered| {
+            let seen = shown(s, offered);
+            let (before, doc, steps) = (disk(paths), s.doc.clone(), s.undo.len());
+            super::CANCEL_AT.with(|c| c.set(Some(0)));
+            let done = watch(Arc::new(Progress::default()), || write_shown(s, json!({}), &seen));
+            super::CANCEL_AT.with(|c| c.set(None));
+            assert_eq!((&done["committed"], &done["files"], &done["preview"]), (&json!(false), &json!([]), &Value::Null), "{done}");
+            assert_eq!(done["reason"], "cancelled before anything was written");
+            assert!(disk(paths) == before && Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == steps, "{plan:?}");
+            done
+        });
         // Cancel as the walk reaches each ready file: those before it are saved, it and the rest are cancelled and unwritten. The first is
         // stopped by its own save, as any save is.
         for (k, &at) in ready.iter().enumerate() {
-            let (mut s, paths) = files(&folder(&format!("gen-{n}-cancel-{k}")), plan, n);
-            let shown = preview(&mut s, json!({}));
-            let (before, model) = (disk(&paths), s.model.state());
-            super::CANCEL_AT.with(|c| c.set(Some(at + 1)));
-            let done = watch(Arc::new(Progress::default()), || write_shown(&mut s, json!({}), &shown));
-            super::CANCEL_AT.with(|c| c.set(None));
-            assert_eq!(done["committed"], true, "{done}");
-            assert!(Arc::ptr_eq(&model, &s.model.state()), "recording a read evaluates nothing");
-            for &i in &ready {
-                assert_eq!(states(&done)[i], if i < at { "saved" } else { "cancelled" }, "{plan:?} {k}: {done}");
-                assert_eq!(disk(&paths)[i] == before[i], i >= at, "{plan:?} {k} {i}");
-                let name = paths[i].file_name().unwrap().to_str().unwrap();
-                assert_eq!(link(&s, name).file_sha256, Some(digest(&paths[i])), "recorded");
-            }
+            both_ways(&folder(&format!("gen-{n}-cancel-{k}")), plan, n, &|s, paths, offered| {
+                let seen = shown(s, offered);
+                let (before, model) = (disk(paths), s.model.state());
+                super::CANCEL_AT.with(|c| c.set(Some(at + 1)));
+                let done = watch(Arc::new(Progress::default()), || write_shown(s, json!({}), &seen));
+                super::CANCEL_AT.with(|c| c.set(None));
+                assert_eq!(done["committed"], true, "{done}");
+                assert!(Arc::ptr_eq(&model, &s.model.state()), "recording a read evaluates nothing");
+                for &i in &ready {
+                    assert_eq!(states(&done)[i], if i < at { "saved" } else { "cancelled" }, "{plan:?} {k}: {done}");
+                    assert_eq!(disk(paths)[i] == before[i], i >= at, "{plan:?} {k} {i}");
+                    let name = paths[i].file_name().unwrap().to_str().unwrap();
+                    assert_eq!(link(s, name).file_sha256, Some(digest(&paths[i])), "recorded");
+                }
+                done
+            });
         }
     }
+}
+
+/// An offered plan is used by the write of its own preview while all it was worked out from is as it was, and only then; it is gone
+/// after any call, and a copy or another design in this one's place has none. A second prepare comes out other than the preview's here,
+/// so a write that is carried out used the plan.
+#[test]
+fn an_offered_plan_is_used_only_while_all_it_was_worked_out_from_is_as_it_was() {
+    if !alone("an_offered_plan_is_used_only_while_all_it_was_worked_out_from_is_as_it_was") {
+        return;
+    }
+    let dir = folder("offered");
+    let (_, paths) = files(&dir, &[Made::Ready, Made::Unchanged, Made::Stopped], 0);
+    let (master, before) = (dir.join("master.sc"), disk(&paths));
+    let call = |s: &mut Session, plan: Plan, p: Value| {
+        s.offer_link_values(plan);
+        super::ALTER_PREPARED.with(|a| a.set(true));
+        let done = s.execute("component.write_link_values", &p);
+        super::ALTER_PREPARED.with(|a| a.set(false));
+        assert!(s.offered_link_values.is_none(), "{p}: nothing stays offered");
+        done
+    };
+    let mut s = opened(&master);
+    let plan = planned(&s, &json!({}));
+    let token = json!({"preview": plan.token});
+    let done = call(&mut s, plan, token).unwrap();
+    assert_eq!((&done["committed"], states(&done)), (&json!(true), vec!["saved", "unchanged", "left_out"]), "the plan is used");
+    for (path, [file, bak]) in paths.iter().zip(&before) {
+        std::fs::write(path, file.as_ref().unwrap()).unwrap();
+        std::fs::write(backup(path), bak.as_ref().unwrap()).unwrap();
+    }
+    let aged = |path: &Path, seconds: u64| {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    };
+    type Change<'a> = &'a dyn Fn(&mut Session);
+    let gone = dir.join("gone");
+    use solidcraft_io::limits::{self as files, FileLimits};
+    use solidcraft_sketch::limits as sketches;
+    let state: [(&str, Change); 14] = [
+        ("an edit", &|s| drop(run(s, "parameters.add", json!({"name": "other", "expression": "1 mm"})))),
+        ("an edit and its undo", &|s| {
+            run(s, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+            run(s, "edit.undo", json!({}));
+        }),
+        ("a tab", &|s| s.open_designs.set(["another.sc".to_owned()])),
+        ("the path", &|s| s.path = Some(dir.join("other.sc").display().to_string())),
+        ("no path", &|s| s.path = None),
+        ("how results are checked", &|s| s.set_validation(solidcraft_kernel::Validation::Off)),
+        ("the largest design file", &|_| files::set_preferred(FileLimits { design: files::GB, ..FileLimits::DEFAULT }).unwrap()),
+        ("the largest STEP file", &|_| files::set_preferred(FileLimits { step: files::GB, ..FileLimits::DEFAULT }).unwrap()),
+        ("the largest sketch", &|_| sketches::set_max_points(sketches::DEFAULT_POINTS + 1).unwrap()),
+        ("whether parts are healed", &|_| solidcraft_kernel::set_heals_tolerance_defects(false)),
+        ("a file that is written", &|_| aged(&paths[0], 1)),
+        ("a file that agrees", &|_| aged(&paths[1], 1)),
+        ("a file left out", &|_| aged(&paths[2], 1)),
+        ("a file that is gone", &|_| std::fs::rename(&paths[2], &gone).unwrap()),
+    ];
+    for (what, change) in state {
+        let mut s = opened(&master);
+        let plan = planned(&s, &json!({}));
+        let token = json!({"preview": plan.token});
+        change(&mut s);
+        assert!(!plan.is_current(&s), "{what}");
+        let done = call(&mut s, plan, token).unwrap();
+        if gone.exists() {
+            std::fs::rename(&gone, &paths[2]).unwrap();
+        }
+        files::set_preferred(FileLimits::DEFAULT).unwrap();
+        sketches::set_max_points(sketches::DEFAULT_POINTS).unwrap();
+        solidcraft_kernel::set_heals_tolerance_defects(true);
+        assert_eq!((&done["committed"], disk(&paths) == before), (&json!(false), true), "{what}: {done}");
+    }
+    // Each candidate is asked for once, whatever links have it and by whatever names; this design's own file is none of them.
+    let mut s = opened(&master);
+    let (component, mut twin) = s.doc.links.iter().find(|(_, l)| l.path.ends_with("a.sc")).map(|(c, l)| (*c, l.clone())).unwrap();
+    s.doc_mut().links.insert(component + 1000, twin.clone());
+    twin.path = master.display().to_string();
+    s.doc_mut().links.insert(component + 1001, twin.clone());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&paths[0], dir.join("alias.sc")).unwrap();
+        twin.path = dir.join("alias.sc").display().to_string();
+        s.doc_mut().links.insert(component + 1002, twin.clone());
+    }
+    twin.path = dir.join("missing.sc").display().to_string();
+    s.doc_mut().links.insert(component + 1003, twin);
+    let plan = planned(&s, &json!({}));
+    let mut candidates: Vec<_> = paths.iter().map(|p| p.display().to_string()).collect();
+    candidates.push(dir.join("missing.sc").display().to_string());
+    assert_eq!(plan.stamps.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), candidates);
+    aged(&master, 3);
+    super::ASKED.with(|a| a.borrow_mut().1.clear());
+    assert!(plan.is_current(&s));
+    assert_eq!(super::ASKED.with(|a| a.borrow().1.len()), candidates.len(), "one question each");
+    std::fs::write(dir.join("missing.sc"), b"there now").unwrap();
+    assert!(!plan.is_current(&s), "one that could not be read");
+    std::fs::remove_file(dir.join("missing.sc")).unwrap();
+    let mut s = opened(&master);
+    let asked: [(Value, bool); 6] = [
+        (json!({"preview": "another"}), true),
+        (json!({"dry_run": true}), true),
+        (json!({"files": [paths[0]]}), true),
+        (json!({"files": []}), true),
+        (json!({"files": 3}), false),
+        (json!({"preview": null}), false),
+    ];
+    for (mut p, answered) in asked {
+        let plan = planned(&s, &json!({}));
+        let token = json!(plan.token);
+        p.as_object_mut().unwrap().entry("preview").or_insert(token);
+        let token = plan.token.clone();
+        let done = call(&mut s, plan, p.clone());
+        assert!(done.as_ref().is_ok_and(|d| d["preview"] != token) == answered, "{p}: prepared again");
+        assert!(done.is_ok() == answered && done.is_ok_and(|d| d["committed"] == false) == answered, "{p}");
+        assert!(disk(&paths) == before, "{p}");
+    }
+    // A touched file with the same bytes: the plan is dropped, and the write goes its ordinary way.
+    let plan = planned(&s, &json!({}));
+    let token = json!({"preview": plan.token});
+    aged(&paths[2], 2);
+    s.offer_link_values(plan);
+    assert!(s.scratch().offered_link_values.is_none(), "a copy has none");
+    assert_eq!(states(&run(&mut s, "component.write_link_values", token)), ["saved", "unchanged", "left_out"]);
+    let plan = planned(&s, &json!({}));
+    s.offer_link_values(plan);
+    s.replace_design(Session::default());
+    assert!(s.offered_link_values.is_none(), "nor has another design in its place");
+    let plan = planned(&opened(&master), &json!({}));
+    s.offer_link_values(plan);
+    s.withdraw_link_values();
+    assert!(s.offered_link_values.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A preview made apart from the command answers as its dry run does: the host's check, the strict and the warning parameter checks, the
+/// browser build, a component that is gone, Cancel (no plan then); a panic in it is an error.
+#[test]
+fn a_preview_made_apart_answers_as_the_dry_run() {
+    let dir = folder("apart");
+    let door = dir.join("door.sc");
+    save_part(&door, "h", "5 mm", &[]);
+    let mut s = master(&dir, &[(&door, "Door")], "7 mm");
+    let both = |s: &mut Session, p: Value| {
+        let mut asked = p.clone();
+        asked["dry_run"] = json!(true);
+        let (copy, caller, given) = (s.scratch(), Caller::current(), p.clone());
+        let mut copy = copy;
+        copy.path.clone_from(&s.path);
+        copy.param_check = s.param_check;
+        let progress = solidcraft_doc::progress::current();
+        let hooks = (super::BROWSER_STORAGE.with(std::cell::Cell::get), super::PANIC_PREPARING.with(std::cell::Cell::get));
+        let preview = move || {
+            super::BROWSER_STORAGE.with(|b| b.set(hooks.0));
+            super::PANIC_PREPARING.with(|p| p.set(hooks.1));
+            solidcraft_doc::progress::watch_nested(progress, || copy.preview_link_values(&caller, &given)).map_err(|e| e.to_string())
+        };
+        let apart = std::thread::spawn(preview).join().unwrap();
+        let ran = s.execute("component.write_link_values", &asked).map_err(|e| e.to_string());
+        assert_eq!(apart.as_ref().map(|(reply, _)| reply).map_err(Clone::clone), ran.as_ref().map_err(Clone::clone), "{p}");
+        apart.map(|(reply, plan)| (reply, plan.is_some()))
+    };
+    for p in [json!({}), json!({"component": "Door"}), json!({"files": []})] {
+        assert!(both(&mut s, p).is_ok_and(|(_, plan)| plan));
+    }
+    let odd = json!({"files": [], "odd": 1});
+    for (level, warned) in [(crate::schema::ParamCheck::Warn, true), (crate::schema::ParamCheck::Strict, false)] {
+        s.param_check = level;
+        assert_eq!(both(&mut s, odd.clone()).is_ok_and(|(reply, _)| reply["param_warnings"][0].is_string()), warned);
+    }
+    s.param_check = crate::schema::ParamCheck::Off;
+    assert!(both(&mut s, json!({"component": 999})).is_err());
+    super::BROWSER_STORAGE.with(|b| b.set(true));
+    assert!(both(&mut s, json!({})).is_err());
+    super::BROWSER_STORAGE.with(|b| b.set(false));
+    s.set_command_check(Some(Arc::new(|_, _, _| Err("not here".into()))));
+    assert!(both(&mut s, json!({})).is_err_and(|e| e.contains("not here")));
+    // The host's check sees the folders and the hosts of the caller, on whatever thread it runs.
+    use solidcraft_io::vfs;
+    s.set_command_check(Some(Arc::new(|_, _, _| {
+        let here = (vfs::current_scope().is_some(), vfs::check_design_path("//once.example/share/a.sc", None).is_ok());
+        Err(format!("{here:?}"))
+    })));
+    let scope = Some(vfs::PathScope::new([dir.clone()]));
+    let [plain, scoped, allowed] = [
+        both(&mut s, json!({})),
+        vfs::scoped(scope, || both(&mut s, json!({}))),
+        vfs::allowing_hosts(&["once.example".to_owned()], || both(&mut s, json!({}))),
+    ]
+    .map(|r| r.unwrap_err());
+    assert!(plain != scoped && plain != allowed && scoped.contains("true"), "{plain} {scoped} {allowed}");
+    s.set_command_check(None);
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let stopped = solidcraft_doc::progress::watch(progress, || both(&mut s, json!({}))).unwrap();
+    assert!(!stopped.1 && stopped.0["files"] == json!([]), "{stopped:?}");
+    super::PANIC_PREPARING.with(|p| p.set(true));
+    let failed = both(&mut s, json!({})).unwrap_err();
+    super::PANIC_PREPARING.with(|p| p.set(false));
+    assert!(failed.contains("a test's panic"), "{failed}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Cancel, wherever it comes in a prepare: the disk is asked for no other file after it, and there is no plan.
+#[test]
+fn a_cancelled_prepare_asks_the_disk_for_no_other_file() {
+    use solidcraft_doc::progress::{Progress, watch};
+    let dir = folder("cancelled");
+    let (_, paths) = files(&dir, &[Made::Ready, Made::Ready, Made::Unchanged, Made::Stopped], 0);
+    let s = opened(&dir.join("master.sc"));
+    s.open_designs.set(["t1.sc", "t2.sc"].map(|tab| dir.join(tab).display().to_string()));
+    let p = json!({"files": paths});
+    let run = |at: Option<usize>| {
+        super::ASKED.with(|a| *a.borrow_mut() = (at, Vec::new()));
+        let planned = watch(Arc::new(Progress::default()), || prepare(&s, &Request::read(&s, &p, false).unwrap()).is_some());
+        let names = super::ASKED.with(|a| std::mem::take(&mut a.borrow_mut().1));
+        super::ASKED.with(|a| *a.borrow_mut() = (None, Vec::new()));
+        // A file and its backup are one.
+        (planned, names.iter().map(|f| f.file_name().unwrap().to_string_lossy().replace(".bak", "")).collect::<Vec<_>>())
+    };
+    let (planned, all) = run(None);
+    assert!(planned && paths.iter().all(|p| all.iter().any(|f| p.ends_with(f))) && ["t1.sc", "t2.sc"].iter().all(|t| all.contains(&t.to_string())));
+    for at in 1..=all.len() {
+        let (planned, asked) = run(Some(at));
+        let after: Vec<_> = asked[at..].iter().filter(|f| **f != asked[at - 1] && *f != "master.sc").collect();
+        assert!(!planned && asked[..at] == all[..at] && after.is_empty(), "cancelled at {at}, {}: then {after:?}", asked[at - 1]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `<file>.bak` holds the version replaced, and a second write keeps the one just before it; a JSON file stays JSON, a container a

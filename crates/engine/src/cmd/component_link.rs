@@ -66,6 +66,7 @@ mod write_values;
 pub use parameters::link_facts;
 pub(super) use parameters::read_document;
 pub(crate) use parameters::{drive_links, follow_command, forget_kept, mark_links_reconciled, reading_links_in, take_drive_report};
+pub use write_values::{Caller as LinkValuesCaller, Plan as LinkValuesPlan};
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]

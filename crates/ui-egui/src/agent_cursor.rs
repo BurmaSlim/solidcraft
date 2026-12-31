@@ -201,6 +201,36 @@ impl AgentCursor {
         self.job.is_some()
     }
 
+    /// Tests: `req` acted out for the design whose session is `session`, until this is cleared.
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self, req: crate::control::ControlRequest, session: u64) {
+        let (method, params, reply) = (req.method.clone(), req.params.clone(), req.reply.clone());
+        let (from, stops) = (Pos2::ZERO, VecDeque::new());
+        let (chat_turn, ticket, serial) = (None, req.ticket.clone(), req.serial);
+        self.job = Some(Job {
+            method,
+            params,
+            reply,
+            stops,
+            chat_turn,
+            app_only: false,
+            glide: 1e9,
+            click: 1e9,
+            from,
+            started: 0.0,
+            clicked: false,
+            ahead: None,
+            ticket,
+            serial,
+            session,
+        });
+    }
+
+    /// The request being acted out: its method and parameters.
+    pub(crate) fn acting(&self) -> Option<(&str, &Value)> {
+        self.job.as_ref().map(|job| (job.method.as_str(), &job.params))
+    }
+
     /// Since when the pointer has waited at its last stop for its command to compute (ms), and
     /// the command.
     pub fn computing(&self) -> Option<(f64, String)> {

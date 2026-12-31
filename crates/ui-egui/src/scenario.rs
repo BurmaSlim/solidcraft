@@ -446,6 +446,7 @@ impl Harness {
     fn busy(&self) -> bool {
         !self.app.file_load.idle()
             || self.app.link_parameters_reading.is_some()
+            || crate::write_link_values_dialog::previewing(&self.app)
             || self.app.saving.is_some()
             || self.app.insert_read.is_some()
             || crate::open_meshing::active(&self.app)

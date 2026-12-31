@@ -4447,6 +4447,14 @@ pub(crate) fn note_open_designs(app: &mut SolveApp) {
     for slot in app.docs.slots.iter_mut().flatten() {
         slot.session.open_designs = list.clone();
     }
+    crate::write_link_values_dialog::follow(app);
+}
+
+/// The design in tab `tab` (its `document_id`), shown or behind another, while that tab is open.
+pub(crate) fn document_of_tab(app: &SolveApp, tab: u64) -> Option<&str> {
+    let behind = || app.docs.slots.iter().flatten().find(|slot| slot.tab == tab).map(|slot| &slot.session);
+    let session = (app.docs.active_tab == tab).then_some(&app.session).or_else(behind);
+    session.map(|s| s.document_id.as_str())
 }
 
 /// Every open design, in tab order (the shown one in its place): what the web app keeps a copy

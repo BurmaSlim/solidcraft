@@ -647,6 +647,18 @@ impl Drop for FileLoad {
     }
 }
 
+/// Whether a file being read, or waiting to be, changes the design shown once it is in: an insert, Update Links, a point cloud read again.
+pub(crate) fn change_waits(app: &SolveApp) -> bool {
+    let load = &app.file_load;
+    let here = |r: &Request| {
+        let design = r.design.as_deref().zip(app.session.path.as_deref());
+        r.tab == Some(app.docs.current_tab()) || design.is_some_and(|(a, b)| crate::documents::same_path(a, b))
+    };
+    let running = load.running.iter().chain(&load.waiting).filter(|r| !r.cancelled()).map(|r| &r.request);
+    // An open or a recovery is bound to no design: it opens one.
+    running.chain(&load.queued).any(|r| !r.kind.exports() && here(r))
+}
+
 struct BrowserProgress {
     done: usize,
     total: usize,
@@ -671,6 +683,12 @@ fn browser_progress(r: &Running) -> Option<&BrowserProgress> {
 }
 
 impl FileLoad {
+    /// Tests: `request` waits in the queue.
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self, request: Request) {
+        self.queued.push_back(request);
+    }
+
     /// The shell claims only the meshing phase of a staged design open. The
     /// scratch session owns every mesh cell until the matching request lands.
     pub fn browser_mesh_work(&mut self) -> Option<(u64, Arc<solidcraft_engine::doc::ModelState>)> {

@@ -881,6 +881,20 @@ impl ControlJob {
         }
     }
 
+    /// Tests: `req` computing until this is dropped.
+    #[cfg(test)]
+    pub(crate) fn held(req: ControlRequest) -> Self {
+        let done = std::sync::mpsc::channel().1;
+        ControlJob {
+            req,
+            work: Work::Answer { inspection: None, writes_file: false },
+            done,
+            started: crate::now_ms(),
+            label: String::new(),
+            steps: None,
+        }
+    }
+
     /// Return this job's request to a held queue if it was not cancelled meanwhile.
     pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
         if let Some(steps) = &self.steps {
@@ -1871,6 +1885,29 @@ impl SolveApp {
     pub(crate) fn agent_next(&self) -> Vec<(usize, String)> {
         let steps = self.agent_steps();
         steps.iter().flat_map(|s| s.upcoming()).take(MAX_NEXT_SHOWN).map(|(i, l)| (i + 1, l.to_string())).collect()
+    }
+
+    /// Whether a change of the design shown by a command is computing or waiting its turn, whoever asked for it.
+    pub(crate) fn change_waits(&self) -> bool {
+        let changes = |method: &str, params: &Value| {
+            let forgets = executed(params).is_some_and(|(id, p)| spec_id(id) == Some("edit.restore_checkpoint") && p["forget"] == true);
+            changes_the_design(method)
+                && solidcraft_engine::control_pending::effect(method, params) == solidcraft_control::Effect::Changes
+                && !forgets
+        };
+        let running = [&self.control_job, &self.chat_jobs.job].into_iter().flatten().map(|job| &job.req);
+        let asked = self.control_held.iter().chain(&self.chat_jobs.held).chain(running).map(|req| (req.method.as_str(), &req.params));
+        self.deferred.is_some()
+            || !self.deferred_queue.is_empty()
+            || self.start_after_roll.is_some()
+            || self.timeline_playback.is_some()
+            || self.delete_check.is_some()
+            || self.applying.is_some()
+            || asked.chain(self.agent.acting()).any(|(method, params)| changes(method, params))
+            || crate::file_load::change_waits(self)
+            || crate::edit_in_place::refreshing_assembly(self).is_some()
+            || crate::forms_prototype::change_waits(self)
+            || crate::render_workspace::library::import_waits(self)
     }
 
     /// The design changes held behind what is running, in the order they run, as (serial, command).

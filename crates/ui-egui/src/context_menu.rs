@@ -2847,6 +2847,20 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     item
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: this is the browser build.
+    pub(crate) static BROWSER_BUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn browser_build() -> bool {
+    #[cfg(test)]
+    if BROWSER_BUILD.with(std::cell::Cell::get) {
+        return true;
+    }
+    cfg!(target_arch = "wasm32")
+}
+
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
 fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
@@ -2943,7 +2957,13 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         if let Some((label, params)) = crate::linked_source::link_mode_item(doc, id, first) {
             own.push(cmd(app, "component.link_mode", label).with(params));
         }
-    } else if id != 0 {
+    }
+    // A link that passes values, or on the top row any: the files they name can take those values. Not where the command is refused.
+    if !browser_build() && if id == 0 { doc.links.keys().any(|c| doc.link_passes_values(*c)) } else { doc.link_passes_values(id) } {
+        let item = act("ui.writeLinkValues", tr!("ui.write_values.menu"), "save");
+        own.push(if id == 0 { item } else { item.with(json!({"component": id})) });
+    }
+    if id != 0 && !doc.links.get(&id).is_some_and(|link| link.is_design()) {
         // Offered even when the component can't go, greyed out with the reason (#18623).
         own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         // With components inside it, the link can keep them here too (#30404).

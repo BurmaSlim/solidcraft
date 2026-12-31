@@ -1,0 +1,23 @@
+[
+ {"note": "Write Values to Design: the master passes its height to the door; from the Browser's menu the dialog previews the door's file at that height and Write saves it, with the version before as its backup."},
+ {"call": "engine.execute", "params": {"command": "parameters.add", "params": {"name": "h", "expression": "5 mm"}}},
+ {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 20, "height": "h", "body_name": "Panel"}}},
+ {"call": "engine.execute", "params": {"command": "file.save", "params": {"path": "$DIR/door.sc"}}},
+ {"call": "engine.execute", "params": {"command": "file.new"}},
+ {"call": "engine.execute", "params": {"command": "parameters.add", "params": {"name": "height", "expression": "9 mm"}}},
+ {"call": "engine.execute", "params": {"command": "component.insert_design", "params": {"path": "$DIR/door.sc", "name": "Door", "parameter_expressions": {"h": "height"}}}},
+ {"call": "engine.execute", "params": {"command": "file.save", "params": {"path": "$DIR/master.sc"}}},
+ {"expect": {"volume": 1800, "errors": 0}},
+ {"click": {"browser": "Door:1"}, "button": "right"},
+ {"call": "ui.menuPick", "params": {"item": "ui.writeLinkValues"}},
+ {"until": {"shown_handles": ["write_values:ok"]}},
+ {"expect": {"shown_handles": ["write_values:file:0"]}},
+ {"click": {"handle": "write_values:ok"}},
+ {"until": {"hidden_handles": ["write_values:file:0"]}},
+ {"click": {"handle": "write_values:cancel"}},
+ {"expect": {"hidden_handles": ["write_values:ok"]}},
+ {"call": "engine.execute", "params": {"command": "doc.open", "params": {"path": "$DIR/door.sc"}}},
+ {"expect": {"volume": 1800, "errors": 0}},
+ {"call": "engine.execute", "params": {"command": "doc.open", "params": {"path": "$DIR/door.sc.bak"}}},
+ {"expect": {"volume": 1000, "errors": 0}}
+]

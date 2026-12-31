@@ -13,6 +13,11 @@ pub(crate) struct PendingFeatureEdit {
     pub(crate) started: f64,
 }
 
+/// A feature editor is open (the timeline is rolled back for it) or being prepared in the design shown.
+pub(crate) fn open(app: &SolveApp) -> bool {
+    app.editing_state.is_some() || app.pending_feature_edit.is_some() || app.dialog.as_ref().is_some_and(|d| d.editing.is_some())
+}
+
 impl PendingFeatureEdit {
     pub(crate) fn cancel(&mut self) {
         self.feature = None;

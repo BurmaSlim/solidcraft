@@ -51,6 +51,25 @@ pub struct Drag {
     pub(crate) ghost: Arc<Vec<String>>,
 }
 
+#[cfg(test)]
+impl Drag {
+    /// Tests: a drag held still.
+    pub(crate) fn held() -> Drag {
+        Drag {
+            path: Vec::new(),
+            local: Vec3::ZERO,
+            origin: Vec3::ZERO,
+            normal: Vec3::Z,
+            checkpoint: None,
+            step: None,
+            snap: None,
+            snapped: None,
+            flush: None,
+            ghost: Arc::default(),
+        }
+    }
+}
+
 /// Why a press in Assemble mode on a body moves nothing.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Stuck {

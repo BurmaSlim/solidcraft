@@ -56,6 +56,35 @@ struct Drag {
     frames: Frames,
 }
 
+#[cfg(test)]
+impl Mode {
+    /// Tests: a handle held still, whose frames run on the design, as its history stands at
+    /// `history` (`Session::history_traversals`).
+    pub(crate) fn held(doc: Arc<Document>, history: u64) -> Mode {
+        let axis = joints::MotionAxis { joint: 0, index: 0, origin: Vec3::ZERO, axis: Vec3::Z, angular: false, scale: 1.0, planar_pivot: None };
+        let world = joints::occurrence_world(&doc, 0);
+        let frames = Frames::Applied { step: None, checkpoint: None, history };
+        let drag = Drag {
+            axis: axis.clone(),
+            initial: 0.0,
+            world,
+            last_world: world,
+            painted_world: world,
+            start: 0.0,
+            last: 0.0,
+            raw: 0.0,
+            snapped: 0.0,
+            anchor_raw: 0.0,
+            anchor_value: 0.0,
+            fine: false,
+            actual: 0.0,
+            frames,
+            turn: None,
+        };
+        Mode { occurrence: 0, path: Vec::new(), axes: vec![axis], drag: Some(drag), local_anchor: Vec3::ZERO, doc }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Frames {
     /// Each frame is solved on the drag's own copy of the design and shown via GPU motions; the

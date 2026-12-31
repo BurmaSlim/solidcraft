@@ -578,6 +578,20 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
     true
 }
 
+/// Its Cancel would put back expressions applied live to the design.
+pub(crate) fn reversible(app: &SolveApp) -> bool {
+    app.params.as_ref().is_some_and(|d| !d.applied.is_empty() || !d.applying.is_empty())
+}
+
+/// Tests: the dialog open with `name` applied live, over `before`.
+#[cfg(test)]
+pub(crate) fn applied_live(app: &mut SolveApp, name: &str, before: &str, now: &str) {
+    open(app);
+    if let Some(d) = app.params.as_mut() {
+        d.applied.insert(name.into(), (before.into(), now.into()));
+    }
+}
+
 /// Draw the dialog when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Completions are offered only when the Parameters dialog is open or a focused expression

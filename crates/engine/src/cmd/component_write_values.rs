@@ -5,7 +5,9 @@
 //! return; then only the files that no fact stops are prepared in memory at the new values. [`decide`] works out each file's row from
 //! those facts alone; it reads nothing. [`publish`] decides nothing and reads no linked file: it compares what prepare saw with what is
 //! there now, saves each `ready` file's prepared bytes as `file.save` saves them, and records the reads. A preview is prepare alone; a
-//! write prepares again, and writes nothing unless the token of what it found is the token of the preview it was given.
+//! write prepares again, and writes nothing unless the token of what it found is the token of the preview it was given. A caller that kept
+//! a preview's plan ([`Session::preview_link_values`]) may offer it to that write ([`Session::offer_link_values`]), which then doesn't
+//! prepare again while everything the plan was worked out from is as it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,14 +17,14 @@ use serde_json::{Value, json};
 use solidcraft_doc::config::{RuleEffect, RuleTrace};
 use solidcraft_doc::link_values::{BodiesReason, FileSeen, ValueState, compare_value};
 use solidcraft_doc::{DesignLink, Document, FeatureKind};
-use solidcraft_io::design_lock::{FileStamp, stamp};
+use solidcraft_io::design_lock::{self, FileStamp};
 
 use super::super::design_link::{absolute, compared, link_paths, linked_files, real_file, resolve};
 use super::super::file;
 use super::parameters::{collect_kept, link_facts, settable, with_own_report, without_drive};
 use crate::params::bad;
 use crate::schema::component_write_values::{WriteChange, WriteFileRow, WriteLinkValuesResult, WritePlacement, WriteReason, WriteState};
-use crate::{Result, Session};
+use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.write_link_values";
 
@@ -57,6 +59,8 @@ pub(super) struct FileFacts {
     pub unreadable: Option<String>,
     /// The digest of its bytes; `None`: they can't be read.
     pub digest: Option<String>,
+    /// The path it was read through and its size and time just before, also of one that can't be read; `None`: a name that is refused.
+    pub seen: Option<(String, Option<FileStamp>)>,
     /// A newer SolidCraft saved it with something this version keeps but can't read.
     pub newer: bool,
     /// It carries signature records, valid or not.
@@ -247,6 +251,7 @@ enum Named {
 /// a file outside the caller's folders.
 fn refused(own: Option<&str>, name: &str) -> Option<String> {
     let whole = absolute(&resolve(own, name)).display().to_string();
+    asked_of(Path::new(&whole));
     let checked = solidcraft_io::vfs::design_path_refusal(name, own).map_or(Ok(()), |_| solidcraft_io::vfs::check_design_path(name, own));
     checked.and_then(|()| solidcraft_io::vfs::check_design_path(&whole, own)).err().map(|e| e.to_string())
 }
@@ -262,6 +267,7 @@ fn named(own: Option<&str>, name: &str) -> Named {
 
 /// The real path of `opened`, in the one form paths are compared in; of a file that is missing, that of its folder goes before its name.
 fn real(opened: &Path) -> String {
+    asked_of(opened);
     let missing = || Some(real_file(opened.parent()?)?.join(opened.file_name()?));
     compared(&real_file(opened).or_else(missing).unwrap_or_else(|| absolute(opened)))
 }
@@ -305,7 +311,7 @@ impl Request {
             None | Some(Value::Null) => None,
             Some(Value::Array(list)) => {
                 let file = |v: &Value| v.as_str().map(|f| named(s.path.as_deref(), f));
-                Some(list.iter().map(file).collect::<Option<Vec<_>>>().ok_or_else(|| bad(CMD, "`files` must be a list of paths"))?)
+                Some(list.iter().take_while(going).map(file).collect::<Option<Vec<_>>>().ok_or_else(|| bad(CMD, "`files` must be a list of paths"))?)
             }
             Some(_) => return Err(bad(CMD, "`files` must be a list of paths")),
         };
@@ -352,13 +358,17 @@ struct Save {
 }
 
 /// What a preview shows and a write carries out, with what it was worked out from.
-pub(super) struct Plan {
+pub struct Plan {
     files: Vec<(WriteFileRow, Option<Save>)>,
-    pub(super) token: String,
+    token: String,
+    request: Value,
     doc: Arc<Document>,
     design: craft_plugin::DesignToken,
     path: Option<String>,
     tabs: Vec<String>,
+    preferences: Preferences,
+    /// [`FileFacts::seen`] of each file.
+    stamps: Vec<(String, Option<FileStamp>)>,
 }
 
 impl Plan {
@@ -367,14 +377,68 @@ impl Plan {
         Arc::ptr_eq(&self.doc, &s.doc) && self.design == s.design_token() && self.path == s.path && self.tabs == s.open_designs.files()
     }
 
-    fn rows(self) -> Vec<WriteFileRow> {
-        self.files.into_iter().map(|(row, _)| row).collect()
+    /// Whether everything it was worked out from is as it was: the design and the tabs, the preferences, and each file's size and time,
+    /// whether it is written or not. No file is read.
+    pub fn is_current(&self, s: &Session) -> bool {
+        self.fits(s) && self.preferences == Preferences::of(s) && self.stamps.iter().all(|(name, then)| stamp(name) == *then)
     }
+
+    fn rows(&self) -> Vec<WriteFileRow> {
+        self.files.iter().map(|(row, _)| row.clone()).collect()
+    }
+}
+
+/// What the thread that asks for a preview holds and a prepare reads, for a thread that makes it: the one place where such a member is added.
+pub struct Caller {
+    /// The folders it may read, and the hosts allowed for this one action.
+    access: solidcraft_io::vfs::ThreadContext,
+}
+
+impl Caller {
+    /// This thread's.
+    pub fn current() -> Self {
+        Self { access: solidcraft_io::vfs::ThreadContext::current() }
+    }
+
+    fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.access.run(f)
+    }
+}
+
+/// Every preference that Preferences applies at once and [`prepare`] reads: the one place where such a preference is added.
+#[derive(PartialEq)]
+struct Preferences {
+    validation: solidcraft_kernel::Validation,
+    largest_files: solidcraft_io::limits::FileLimits,
+    largest_sketch: usize,
+    heals: bool,
+}
+
+impl Preferences {
+    fn of(s: &Session) -> Self {
+        Self {
+            validation: s.validation(),
+            largest_files: solidcraft_io::limits::effective(),
+            largest_sketch: solidcraft_sketch::limits::max_points(),
+            heals: solidcraft_kernel::heals_tolerance_defects(),
+        }
+    }
+}
+
+fn stamp(name: &str) -> Option<FileStamp> {
+    asked_of(Path::new(name));
+    design_lock::stamp(name)
+}
+
+/// Whether a prepare goes on to its next file: asked before each, in every loop over files. What a cancelled one found is never used.
+fn going<T>(_: &T) -> bool {
+    !solidcraft_doc::progress::cancelled()
 }
 
 /// What writing `request` would do. It changes nothing, in this design or on disk. `None`: cancelled.
 fn prepare(s: &Session, request: &Request) -> Option<Plan> {
-    let tabs = s.open_designs.files();
+    // Taken before anything is read.
+    let (tabs, preferences) = (s.open_designs.files(), Preferences::of(s));
     let (facts, mut saves) = gather(s, request, &tabs);
     let files: Vec<_> = decide(&facts)
         .into_iter()
@@ -390,7 +454,9 @@ fn prepare(s: &Session, request: &Request) -> Option<Plan> {
         "rows": rows});
     let token = DesignLink::file_digest(&serde_json::to_vec(&bound).unwrap_or_default());
     cancel_before(usize::MAX);
-    let plan = Plan { files, token, doc: s.doc.clone(), design, path: s.path.clone(), tabs };
+    let (doc, path, request) = (s.doc.clone(), s.path.clone(), request.given.clone());
+    let stamps = facts.iter().filter_map(|f| f.seen.clone()).collect();
+    let plan = Plan { files, token, request, doc, design, path, tabs, preferences, stamps };
     (!solidcraft_doc::progress::cancelled()).then_some(plan)
 }
 
@@ -399,7 +465,7 @@ fn prepare(s: &Session, request: &Request) -> Option<Plan> {
 fn gather(s: &Session, request: &Request, tabs: &[String]) -> (Vec<FileFacts>, BTreeMap<String, Save>) {
     let own_path = s.path.as_deref();
     let mut by_file: BTreeMap<Named, Vec<Placement>> = BTreeMap::new();
-    for (component, link) in s.doc.links.iter().filter(|(_, l)| l.is_design() && !l.path.is_empty()) {
+    for (component, link) in s.doc.links.iter().filter(|(_, l)| l.is_design() && !l.path.is_empty()).take_while(going) {
         // What the name refuses is known from its text and the design, before the disk is asked anything about it; a placement whose
         // linked bodies are gone still names its file.
         let (file, whole) = (named(own_path, &link.path), absolute(&resolve(own_path, &link.path)));
@@ -414,16 +480,14 @@ fn gather(s: &Session, request: &Request, tabs: &[String]) -> (Vec<FileFacts>, B
     if let Some(own) = &own {
         by_file.remove(&Named::File(own.clone()));
     }
-    let open = tabs.iter().filter_map(|name| opened_file(name)).chain(own).collect();
-    let linked = link_paths(&s.doc).filter_map(|path| linked_file(own_path, path)).collect();
+    let open = tabs.iter().take_while(going).filter_map(|name| opened_file(name)).chain(own).collect();
+    let linked = link_paths(&s.doc).take_while(going).filter_map(|path| linked_file(own_path, path)).collect();
     // A file is written when a link passes it values; every link to it is then one of its placements.
     by_file.retain(|_, placements| placements.iter().any(|p| s.doc.link_passes_values(p.component)));
-    let mut read: Vec<_> = by_file.iter().map(|(file, placements)| file_facts(s, request, [&open, &linked], file, placements)).collect();
+    let facts = |(file, placements): (&Named, &Vec<Placement>)| file_facts(s, request, [&open, &linked], file, placements);
+    let mut read: Vec<_> = by_file.iter().take_while(going).map(facts).collect();
     let mut saves = BTreeMap::new();
-    for (f, read) in read.iter_mut().filter(|(f, _)| needs_preparing(f)) {
-        if solidcraft_doc::progress::cancelled() {
-            break;
-        }
+    for (f, read) in read.iter_mut().filter(|(f, _)| needs_preparing(f)).take_while(going) {
         let Some(read) = read else { continue };
         let (prepared, save) = prepare_file(read, &changes(f), &builds(f), s.validation());
         f.prepared = Some(prepared);
@@ -449,8 +513,11 @@ fn file_facts(
         Named::File(_) => placements.iter().find(|p| !p.named_otherwise).or(placements.first()),
         Named::Refused(_) => None,
     };
-    let disk = reader.and_then(|p| stamp(&p.whole.display().to_string()));
-    let read = reader.map(|p| super::read_link(&p.whole, s.path.as_deref(), false).map_err(|e| e.to_string()));
+    let seen = reader.map(|p| p.whole.display().to_string()).map(|name| {
+        let then = stamp(&name);
+        (name, then)
+    });
+    let read = reader.inspect(|p| asked_of(&p.whole)).map(|p| super::read_link(&p.whole, s.path.as_deref(), false).map_err(|e| e.to_string()));
     let bytes = read.as_ref().and_then(|read| read.as_ref().ok());
     let digest = bytes.map(|bytes| DesignLink::file_digest(bytes));
     let doc = bytes.map(|bytes| super::read_document(Path::new(&path), bytes, false).map(|(doc, _)| doc).map_err(|e| e.to_string()));
@@ -459,7 +526,8 @@ fn file_facts(
         _ => None,
     };
     let doc = doc.and_then(std::result::Result::ok);
-    let mut f = FileFacts { chosen: request.chooses(file, placements), digest, ..FileFacts::default() };
+    let disk = seen.as_ref().and_then(|(_, then)| *then);
+    let mut f = FileFacts { chosen: request.chooses(file, placements), digest, seen, ..FileFacts::default() };
     // A write replaces the file and its backup.
     if matches!(file, Named::File(_)) {
         let backup = real(&solidcraft_io::backup_path(Path::new(&path)));
@@ -593,6 +661,7 @@ fn prepare_file(
     builds: &[(Vec<(String, String)>, bool)],
     validation: solidcraft_kernel::Validation,
 ) -> (Prepared, Option<Save>) {
+    asked_of(&read.file);
     let path = read.file.display().to_string();
     let mut session = match file::opened_from_bytes(&path, &read.bytes, read.disk, validation, true) {
         Ok(session) => session,
@@ -610,6 +679,8 @@ fn prepare_file(
     let bodiless = || super::session_bodies(&session, &path, false, false).err().map(|e| e.to_string());
     let fails = changed.err().map(|e| e.to_string()).or_else(|| kept.into_iter().next()).or(failing).or_else(bodiless).or_else(refused);
     let evaluated = session.doc.own_parameter_values();
+    #[cfg(test)]
+    assert!(!PANIC_PREPARING.with(std::cell::Cell::get), "a test's panic");
     #[cfg(test)]
     if ALTER_PREPARED.with(std::cell::Cell::get) {
         session.doc_mut().name.push('2');
@@ -695,9 +766,13 @@ thread_local! {
     pub(super) static BROWSER_STORAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: each file prepared comes out other than the preview's, as when its rebuild used a font that appeared since.
     pub(super) static ALTER_PREPARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: preparing a file panics.
+    pub(super) static PANIC_PREPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: Cancel comes, through the watched work's own progress, at this place: 0 as publishing starts, then as the walk
     /// reaches each row (`MAX`: once all is prepared).
     pub(super) static CANCEL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests: Cancel comes as the disk is asked for the file of this number; the files asked for.
+    pub(super) static ASKED: std::cell::RefCell<(Option<usize>, Vec<PathBuf>)> = const { std::cell::RefCell::new((None, Vec::new())) };
 }
 
 fn cancel_before(place: usize) {
@@ -710,6 +785,21 @@ fn cancel_before(place: usize) {
     }
 }
 
+/// Tests: the disk is asked for `file`, by a prepare.
+fn asked_of(file: &Path) {
+    let _ = file;
+    #[cfg(test)]
+    ASKED.with(|a| {
+        let (cancel_at, asked) = &mut *a.borrow_mut();
+        asked.push(file.to_path_buf());
+        if *cancel_at == Some(asked.len())
+            && let Some(progress) = solidcraft_doc::progress::current()
+        {
+            progress.cancel();
+        }
+    });
+}
+
 fn browser_storage() -> bool {
     #[cfg(test)]
     if BROWSER_STORAGE.with(std::cell::Cell::get) {
@@ -718,28 +808,83 @@ fn browser_storage() -> bool {
     cfg!(target_arch = "wasm32")
 }
 
+fn refuse_browser() -> Result<()> {
+    match browser_storage() {
+        true => Err(bad(CMD, "this storage keeps no backup of a file it replaces, so values are not written into linked designs here")),
+        false => Ok(()),
+    }
+}
+
+fn answer(preview: Option<String>, committed: bool, files: Vec<WriteFileRow>, reason: Option<&str>) -> Result<Value> {
+    super::reply(CMD, WriteLinkValuesResult { preview, committed, files, reason: reason.map(str::to_owned), param_warnings: Vec::new() })
+}
+
+fn cancelled() -> Result<Value> {
+    answer(None, false, Vec::new(), Some("cancelled before anything was written"))
+}
+
+impl Session {
+    /// The reply of a dry run of `component.write_link_values` with the parameters `p`, as `caller` would get it, which changes nothing
+    /// here, and its plan to offer to the write; none when it was cancelled.
+    pub fn preview_link_values(&self, caller: &Caller, p: &Value) -> Result<(Value, Option<Plan>)> {
+        caller.run(|| self.preview_here(p))
+    }
+
+    fn preview_here(&self, p: &Value) -> Result<(Value, Option<Plan>)> {
+        let spec = crate::find_command(CMD).ok_or_else(|| EngineError::UnknownCommand(CMD.into()))?;
+        let mut p = p.as_object().cloned().unwrap_or_default();
+        p.insert("dry_run".into(), true.into());
+        let p = Value::Object(p);
+        self.check_command(spec, &p)?;
+        let mut plan = None;
+        let dry_run = || {
+            refuse_browser()?;
+            plan = prepare(self, &Request::read(self, &p, false)?);
+            plan.as_ref().map_or_else(cancelled, |plan| answer(Some(plan.token.clone()), false, plan.rows(), None))
+        };
+        let scope = crate::crash::Scope::enter();
+        let checked = || crate::schema::run_read_query_checked(self.param_check, &p, CMD, dry_run);
+        let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(checked));
+        drop(scope);
+        let reply = reply.map_err(|p| EngineError::Internal(CMD.into(), crate::panic_words(&*p)))??;
+        Ok((reply, plan))
+    }
+
+    /// Let the next write of the preview `plan` was made for ([`Session::preview_link_values`]) use it.
+    pub fn offer_link_values(&mut self, plan: Plan) {
+        self.offered_link_values = Some(Box::new(plan));
+    }
+
+    /// Whether a plan is offered.
+    pub fn link_values_offered(&self) -> bool {
+        self.offered_link_values.is_some()
+    }
+
+    /// Nothing is offered any more.
+    pub fn withdraw_link_values(&mut self) {
+        self.offered_link_values = None;
+    }
+}
+
 /// `component.write_link_values`.
 pub(super) fn write_values(s: &mut Session, p: &Value) -> Result<Value> {
-    if browser_storage() {
-        return Err(bad(CMD, "this storage keeps no backup of a file it replaces, so values are not written into linked designs here"));
-    }
+    let offered = s.offered_link_values.take();
+    refuse_browser()?;
     let dry_run = p.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
     let preview = p.get("preview").and_then(Value::as_str);
     if !dry_run && preview.is_none() {
         return Err(bad(CMD, "pass `dry_run: true` for a preview, or `preview`: the token a preview returned, to write it"));
     }
     let request = Request::read(s, p, !dry_run)?;
-    let reply = |preview: Option<String>, committed: bool, files: Vec<WriteFileRow>, reason: Option<&str>| {
-        super::reply(CMD, WriteLinkValuesResult { preview, committed, files, reason: reason.map(str::to_owned), param_warnings: Vec::new() })
-    };
-    let cancelled = || reply(None, false, Vec::new(), Some("cancelled before anything was written"));
-    let Some(mut plan) = prepare(s, &request) else { return cancelled() };
+    let usable = |plan: &Plan| !dry_run && preview == Some(plan.token.as_str()) && plan.request == request.given && plan.is_current(s);
+    let offered = offered.filter(|plan| usable(plan)).map(|plan| *plan);
+    let Some(mut plan) = offered.or_else(|| prepare(s, &request)) else { return cancelled() };
     let mut reason = None;
     if let Some(preview) = preview.filter(|_| !dry_run) {
         let token = plan.token.clone();
         plan = match publish(s, plan, preview)? {
             None => return cancelled(),
-            Some(Ok(rows)) => return reply(Some(token), true, rows, None),
+            Some(Ok(rows)) => return answer(Some(token), true, rows, None),
             Some(Err(plan)) if plan.fits(s) => plan,
             Some(Err(_)) => match prepare(s, &request) {
                 Some(plan) => plan,
@@ -748,7 +893,7 @@ pub(super) fn write_values(s: &mut Session, p: &Value) -> Result<Value> {
         };
         reason = Some("this design or a file changed since the preview: nothing was written, and this is the new preview");
     }
-    reply(Some(plan.token.clone()), false, plan.rows(), reason)
+    answer(Some(plan.token.clone()), false, plan.rows(), reason)
 }
 
 #[cfg(test)]

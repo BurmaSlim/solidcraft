@@ -369,6 +369,16 @@ pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
     }
     tool_panel::start(app, mode);
 }
+/// Whether a change of the design by a command of the Form workspace or a Form's repair computes.
+pub(crate) fn change_waits(app: &SolveApp) -> bool {
+    let forms = &app.forms_prototype;
+    forms.repair_entry.is_some() || forms.pending.is_some() || forms.interchange.is_some()
+}
+/// Tests: a Form's repair computes until this is cleared.
+#[cfg(test)]
+pub(crate) fn hold_repair(app: &mut SolveApp, held: bool) {
+    app.forms_prototype.repair_entry = held.then(|| RepairEntry { feature: 1, done: std::sync::mpsc::channel().1 });
+}
 /// Whether `body` holds a face feature `id` made: the trace from a face to its feature that a
 /// face's double-click follows, so it holds through a join, a cut, a split or a fillet.
 pub(crate) fn made_by(body: &solidcraft_engine::doc::ModelBody, id: u64) -> bool {

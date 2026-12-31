@@ -1657,6 +1657,14 @@ pub(crate) struct Playback {
     next_at: f64,
 }
 
+#[cfg(test)]
+impl Playback {
+    /// Tests: a playback between two steps.
+    pub(crate) fn held() -> Self {
+        Playback { revision: 0, position: 0, waiting: false, next_at: f64::MAX }
+    }
+}
+
 const PLAYBACK_STEP_SECONDS: f64 = 0.5;
 
 pub(crate) fn stop_playback(app: &mut SolveApp) {

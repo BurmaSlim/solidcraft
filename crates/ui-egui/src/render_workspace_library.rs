@@ -1842,6 +1842,17 @@ pub(crate) fn favorites_changed(app: &mut SolveApp) {
     }
 }
 
+/// Whether a picture is being imported into the design shown.
+pub(crate) fn import_waits(app: &SolveApp) -> bool {
+    surface_import::waits(app)
+}
+
+/// Tests: a picture is being imported until this is cleared.
+#[cfg(test)]
+pub(crate) fn hold_import(app: &mut SolveApp, held: bool) {
+    surface_import::hold(app, held);
+}
+
 pub(super) fn poll_import(app: &mut SolveApp, ctx: &egui::Context) {
     surface_import::poll(app, ctx);
 }

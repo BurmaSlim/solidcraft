@@ -353,6 +353,8 @@ pub use view_dxf::sketch::exportable as view_dxf_exportable;
 pub use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
+pub use component_link::LinkValuesCaller;
+pub use component_link::LinkValuesPlan;
 pub(crate) use component_link::LinkedRead;
 pub(crate) use component_link::kept_changed;
 pub use component_link::link_facts;

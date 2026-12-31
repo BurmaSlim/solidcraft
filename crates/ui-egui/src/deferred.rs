@@ -256,6 +256,16 @@ impl ChatJobs {
     }
 }
 
+#[cfg(test)]
+impl DeleteCheck {
+    /// Tests: a check that goes on until it is dropped.
+    pub(crate) fn held() -> Self {
+        let done = std::sync::mpsc::channel().1;
+        let then = AfterCheck::Selection(Value::Null);
+        DeleteCheck { done, started: crate::now_ms(), then, kept: Default::default(), revision: 0, progress: Default::default() }
+    }
+}
+
 /// What one design has computing off the window thread or waiting its turn. It belongs to that
 /// design: it waits with its tab while another is shown, holds up nothing there, and goes when
 /// the design closes (the worker runs on to its end and its result is dropped).

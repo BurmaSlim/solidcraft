@@ -165,6 +165,21 @@ fn begin(app: &mut SolveApp, view: &mut super::View, ctx: &egui::Context) -> Res
     }
 }
 
+/// Whether a picture is being imported into the design shown.
+pub(super) fn waits(app: &SolveApp) -> bool {
+    let pending = app.render_workspace.view.library.imported.pending.as_ref();
+    pending.is_some_and(|pending| Weak::ptr_eq(&pending.document, &Arc::downgrade(&app.session.doc)))
+}
+
+/// Tests: a picture is being imported until this is cleared.
+#[cfg(test)]
+pub(super) fn hold(app: &mut SolveApp, held: bool) {
+    let result = Arc::new(std::sync::Mutex::new(std::sync::mpsc::channel().1));
+    let (document, revision) = (Arc::downgrade(&app.session.doc), app.session.revision);
+    let (shot, method) = (app.render_workspace.view.name.clone(), app.render_workspace.view.method);
+    app.render_workspace.view.library.imported.pending = held.then(|| Pending { result, document, revision, shot, method, snapshot: Value::Null });
+}
+
 pub(super) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(pending) = app.render_workspace.view.library.imported.pending.as_ref() else { return };
     let current = pending.revision == app.session.revision

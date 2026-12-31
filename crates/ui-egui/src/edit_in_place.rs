@@ -740,6 +740,14 @@ pub(crate) fn is_refreshing_assembly(app: &SolveApp, session: &Session) -> bool 
     session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &r.assembly))
 }
 
+/// Tests: the design shown reads its links until this is cleared.
+#[cfg(test)]
+pub(crate) fn hold_refresh(app: &mut SolveApp, held: bool) {
+    let assembly = app.session.path.clone().unwrap_or_default();
+    let done = std::sync::mpsc::channel().1;
+    app.edit_in_place.refresh = held.then(|| Refresh { assembly, base: app.session.doc.clone(), done });
+}
+
 /// The name of the design shown, while it reads its links for a part edited in place (it is
 /// not saved until the read is done).
 pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {

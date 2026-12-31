@@ -83,6 +83,29 @@ pub struct Drag {
     told: bool,
 }
 
+#[cfg(test)]
+impl Drag {
+    /// Tests: a drag held still, whose frames run on the design.
+    pub(crate) fn held() -> Drag {
+        let z = Vec3::ZERO;
+        Drag {
+            occurrence: 0,
+            path: Vec::new(),
+            shown_path: Vec::new(),
+            local: z,
+            origin: z,
+            normal: Vec3::Z,
+            pivot: None,
+            pointer: z,
+            ahead: None,
+            frames: Frames::Applied { step: None, behind: false },
+            scope: joints::ReachScope::Chain,
+            joints: None,
+            told: false,
+        }
+    }
+}
+
 /// How a drag's frames reach the design.
 #[derive(Debug)]
 enum Frames {

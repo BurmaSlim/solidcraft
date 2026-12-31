@@ -607,6 +607,7 @@ mod wireframe_silhouettes;
 pub mod worker;
 pub mod workshop;
 pub mod workspace;
+pub mod write_link_values_dialog;
 
 use std::sync::mpsc::Receiver;
 
@@ -1427,6 +1428,8 @@ pub struct SolveApp {
     /// Insert Design drafts whose insert failed or was stopped, each opened again once its design
     /// is the one shown and no other of these dialogs is open.
     pub link_parameters_back: Vec<link_parameters_dialog::Form>,
+    /// Write Values to Design, while its dialog is open.
+    pub write_values: Option<write_link_values_dialog::Form>,
     /// What the last value edit's links could not pass, and why (`parameters.change`'s
     /// `link_warnings`), for the Parameters window.
     pub link_warnings: Vec<String>,
@@ -1961,6 +1964,7 @@ impl SolveApp {
             link_parameters_waiting: None,
             link_parameters_inserting: Vec::new(),
             link_parameters_back: Vec::new(),
+            write_values: None,
             link_warnings: Vec::new(),
             revision_dialog: None,
             import_options: None,
@@ -3539,6 +3543,8 @@ impl SolveApp {
         };
         let r = r.and_then(|value| {
             crate::sketch_view::sync(self)?;
+            #[cfg(test)]
+            write_link_values_dialog::after_command()?;
             Ok(value)
         });
         crate::sketch_view::project(self);
@@ -7699,6 +7705,7 @@ impl SolveApp {
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
         link_parameters_dialog::show(self, ui.ctx());
+        write_link_values_dialog::show(self, ui.ctx());
         plugin_menu::show(self, ui.ctx());
         stand_up::show(self, ui.ctx());
         prefs_notice::show(self, ui.ctx());

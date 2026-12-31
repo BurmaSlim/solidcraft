@@ -104,6 +104,8 @@ pub use cmd::CommandSpec;
 pub use cmd::FromSelection;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
+pub use cmd::LinkValuesCaller;
+pub use cmd::LinkValuesPlan;
 pub use cmd::NotKept;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
@@ -1979,6 +1981,8 @@ pub struct Session {
     pub view_context: ViewContext,
     /// The window's, not the design's: a copy and another design in this one's place keep it. Not saved.
     pub open_designs: OpenDesigns,
+    /// What the next write of link values may use, when it is its preview's ([`Session::offer_link_values`]). Never a copy's.
+    pub(crate) offered_link_values: Option<Box<LinkValuesPlan>>,
     sketch_finish_events: std::collections::VecDeque<SketchFinishEvent>,
     /// The bill of materials views the running command numbered on purpose (a renumber, an item set):
     /// a drawing step's undo puts them back even when they had no numbers before
@@ -3595,6 +3599,7 @@ impl Session {
             sketching_view: None,
             view_context: ViewContext::default(),
             open_designs: Default::default(),
+            offered_link_values: None,
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
@@ -7590,10 +7595,7 @@ impl Session {
         let staged_section = self.drawing_scenes.staged_section.take();
         let r = match r {
             Ok(r) => r,
-            Err(p) => {
-                let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-                Err(EngineError::Internal(spec.id.to_string(), msg))
-            }
+            Err(p) => Err(EngineError::Internal(spec.id.to_string(), panic_words(&*p))),
         };
         if raised.and_then(|raised| raised.upgrade()).is_some_and(|raised| Arc::ptr_eq(&raised, &self.doc)) {
             self.doc = before.doc.clone();
@@ -8481,6 +8483,7 @@ impl Session {
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
             open_designs: OpenDesigns { copy: true, ..self.open_designs.clone() },
+            offered_link_values: None,
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
@@ -8798,6 +8801,7 @@ impl Session {
             sketching_view: None,
             view_context: ViewContext::default(),
             open_designs: OpenDesigns { copy: true, ..self.open_designs.clone() },
+            offered_link_values: None,
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
@@ -10301,6 +10305,11 @@ impl StepFailure {
             None => EngineError::Other(format!("script step {}: {}", self.index + 1, self.error)),
         }
     }
+}
+
+/// What a caught panic said.
+pub(crate) fn panic_words(panic: &(dyn std::any::Any + Send)) -> String {
+    panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default()
 }
 
 /// A step's `params`: an object, or null when it has none. Commands read named parameters, so
