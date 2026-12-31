@@ -11,6 +11,12 @@ pub(super) enum View {
     #[default]
     Named,
     Dimensions,
+    /// Every parameter of every design in the tree, read beside the window.
+    AllDesigns,
+}
+
+impl View {
+    const PAGES: [(View, &'static str); 3] = [(View::Named, "named"), (View::Dimensions, "dimensions"), (View::AllDesigns, "all_designs")];
 }
 
 #[derive(Default)]
@@ -44,7 +50,12 @@ fn view_id() -> egui::Id {
     egui::Id::unique("sc_parameters_view")
 }
 
+/// The page remembered by its name, else by the `bool` remembered before there were three: Dimensions or Named.
 pub(super) fn remembered_view(ctx: &egui::Context) -> View {
+    let name = ctx.data_mut(|m| m.get_persisted::<String>(view_id()));
+    if let Some((view, _)) = View::PAGES.iter().find(|(_, page)| name.as_deref() == Some(*page)) {
+        return *view;
+    }
     if ctx.data_mut(|m| m.get_persisted::<bool>(view_id())).unwrap_or(false) { View::Dimensions } else { View::Named }
 }
 
@@ -228,10 +239,10 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         counts[1] += usize::from(in_dimensions(r));
         counts
     });
-    let mut selected = usize::from(d.redesign.view == View::Dimensions);
+    let mut selected = View::PAGES.iter().position(|(view, _)| *view == d.redesign.view).unwrap_or(0);
     let changed = pinned(ui, |ui| header(app, ui, d, all, &counts, &mut selected));
     if changed && finish_view_edit(app, ui.ctx(), d, all) {
-        d.redesign.view = if selected == 0 { View::Named } else { View::Dimensions };
+        d.redesign.view = View::PAGES.get(selected).map_or(View::Named, |(view, _)| *view);
         d.reset_scroll = true;
         d.redesign.naming = None;
         d.renaming = None;
@@ -246,10 +257,13 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
             d.group_name = Some(GroupNameDraft { id: None, name: String::new(), focus: true, parent: None, namespace: false });
         }
     }
-    ui.ctx().data_mut(|m| m.insert_persisted(view_id(), d.redesign.view == View::Dimensions));
+    let page = View::PAGES.iter().find(|(view, _)| *view == d.redesign.view).map_or("named", |(_, page)| page);
+    ui.ctx().data_mut(|m| m.insert_persisted(view_id(), page.to_owned()));
     crate::scenario::publish_count("params:named:count", counts[0] as f64);
     crate::scenario::publish_count("params:dimensions:count", counts[1] as f64);
-    if d.redesign.view == View::Dimensions {
+    if d.redesign.view == View::AllDesigns {
+        super::all_designs::toolbar(app, ui, d);
+    } else if d.redesign.view == View::Dimensions {
         ui_kit::text(ui, tr!("parameters.redesign.dimensions_hint"), ui_kit::Text::Hint("dimensions_hint"));
     } else if !d.redesign.nudge_dismissed {
         let candidates: Vec<_> = all.iter().filter(|r| !named(r) && r.reader_features > 1).map(|r| r.name.as_str()).take(2).collect();
@@ -303,12 +317,16 @@ pub(super) fn bar_cover(ui: &egui::Ui) -> f32 {
 }
 
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
-    let labels = [tr!("parameters.redesign.named"), tr!("parameters.redesign.dimensions")];
+    let labels = [tr!("parameters.redesign.named"), tr!("parameters.redesign.dimensions"), tr!("parameters.all.page")];
     ui.horizontal(|ui| {
         let t = solidcraft_theme::Tokens::get();
         ui.spacing_mut().item_spacing.x = t.space_6;
         let narrow = ui.available_width() < t.control_height * 20.0;
-        let pages = ui_kit::PageSwitch::new("parameter_pages", &labels).counts(counts).targets(&["params:view:named", "params:view:dimensions"]);
+        let pages = ui_kit::PageSwitch::new("parameter_pages", &labels).counts(counts).targets(&[
+            "params:view:named",
+            "params:view:dimensions",
+            "params:view:all_designs",
+        ]);
         let actions = [
             ("parameters.redesign.export_json", "export_tray", "json"),
             ("parameters.redesign.export_csv", "export_tray", "csv"),
@@ -1237,6 +1255,8 @@ pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog
     let visible = filtered.iter().any(|r| match d.redesign.view {
         View::Named => named(r),
         View::Dimensions => in_dimensions(r),
+        // The All Designs page draws its own list and says itself when it is empty.
+        View::AllDesigns => true,
     });
     if !visible {
         let key = match (d.redesign.view, d.filter.is_empty() && !d.redesign.unused_only) {

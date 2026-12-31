@@ -25,6 +25,8 @@ use solidcraft_engine::doc::expr;
 use crate::SolveApp;
 use crate::ui_kit;
 
+#[path = "params_all_designs.rs"]
+mod all_designs;
 #[path = "params_named.rs"]
 mod redesign;
 pub(crate) use redesign::auto_name;
@@ -52,6 +54,8 @@ const UNITS: [&str; expr::UNITS.len() + 2] = {
 #[derive(Default)]
 pub struct ParamsDialog {
     redesign: redesign::State,
+    /// The All Designs page: its reply and the read beside the window.
+    all: all_designs::State,
     pub filter: String,
     /// The order by name inside each band (#8563), remembered across openings.
     pub(crate) sort: ui_kit::Sort,
@@ -718,10 +722,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                     });
                 }
-                let mut sections = sections(&visible, d.sort);
-                redesign::follow_selection(app, &mut d, &mut sections);
-                table(app, ui, &mut d, &sections, name_floor, &all);
-                redesign::states(app, ui, &mut d, &all, &visible);
+                if d.redesign.view == redesign::View::AllDesigns {
+                    all_designs::table(app, ui, &mut d, &all);
+                } else {
+                    let mut sections = sections(&visible, d.sort);
+                    redesign::follow_selection(app, &mut d, &mut sections);
+                    table(app, ui, &mut d, &sections, name_floor, &all);
+                    redesign::states(app, ui, &mut d, &all, &visible);
+                }
                 ui_kit::ComputeStatus { text: None, busy: false, applying: false }
             },
             |ui| apply_live_checkbox(ui, &mut live_choice, held_status.as_deref()),
@@ -768,10 +776,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !d.previewing {
         d.preview = None;
     }
+    // A read the page no longer shows stops.
+    if d.redesign.view != redesign::View::AllDesigns {
+        d.all.stop();
+    }
+    let open = d.all.take_open();
     if close {
         d.forget_grids(ctx);
     } else {
         app.params = Some(d);
+    }
+    // Opened once the dialog is back with its tab: opening a design open in another tab goes there.
+    if let Some(path) = open {
+        app.open_path_async(&path);
     }
 }
 

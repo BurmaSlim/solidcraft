@@ -27,7 +27,11 @@ fn kit_table_limit(h: &Harness, id: egui::Id) -> Option<f32> {
         use solidcraft_ui_egui::ui_kit::{PageSwitch, icon_label_width};
         let t = solidcraft_theme::Tokens::get();
         let ui = egui::Ui::new(h.ctx.clone(), egui::Id::unique("parameter_width_probe"), egui::UiBuilder::new().max_rect(h.ctx.content_rect()));
-        let labels = [solidcraft_ui_egui::tr!("parameters.redesign.named"), solidcraft_ui_egui::tr!("parameters.redesign.dimensions")];
+        let labels = [
+            solidcraft_ui_egui::tr!("parameters.redesign.named"),
+            solidcraft_ui_egui::tr!("parameters.redesign.dimensions"),
+            solidcraft_ui_egui::tr!("parameters.all.page"),
+        ];
         let counts = ["params:named:count", "params:dimensions:count"].map(|key| solidcraft_ui_egui::scenario::count_of(key).unwrap() as usize);
         let navigation = PageSwitch::new("parameter_width_probe", &labels).counts(&counts).width(&ui);
         let transfers: f32 = ["parameters.redesign.import", "parameters.redesign.export_csv", "parameters.redesign.export_json"]
@@ -67,6 +71,7 @@ fn assert_parameter_header_fits(h: &Harness) {
     for key in [
         "params:view:named",
         "params:view:dimensions",
+        "params:view:all_designs",
         "params:header:actions",
         "params:import",
         "params:export_csv",

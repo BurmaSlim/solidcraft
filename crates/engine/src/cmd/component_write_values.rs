@@ -1205,6 +1205,10 @@ fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>, left
     }
     let mut missing = false;
     let read = reads.then(|| {
+        // A listing says which file it is reading.
+        if given.listing {
+            solidcraft_doc::progress::item(Some((&Path::new(&path).file_name().map_or(path.clone(), |n| n.to_string_lossy().into_owned()), 0, 0)));
+        }
         asked_of(whole);
         let (read, gone) = super::read_link_kind(whole, from, false);
         missing = gone;
