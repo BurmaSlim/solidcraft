@@ -575,6 +575,7 @@ pub use solidcraft_ui_kit as ui_kit;
 mod ui_kit_guard_tests;
 pub(crate) mod undo_merge;
 pub mod update;
+pub mod update_levels_dialog;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;
 mod value_step;
@@ -1412,6 +1413,8 @@ pub struct SolveApp {
     pub(crate) cut_faces: cut_face::Finder,
     /// An STL or OBJ file waiting for the unit its coordinates are in (`mesh_units`).
     pub mesh_units: Option<mesh_units::Ask>,
+    /// Update All Levels, until it is closed and has ended (`update_levels_dialog`).
+    pub update_levels: Option<update_levels_dialog::Form>,
     /// Which values a link passes, while its dialog is open (`link_parameters_dialog`).
     pub link_parameters: Option<link_parameters_dialog::Form>,
     /// A linked design's parameters being read for that dialog.
@@ -1959,6 +1962,7 @@ impl SolveApp {
             quick_measure: Default::default(),
             cut_faces: Default::default(),
             mesh_units: None,
+            update_levels: None,
             link_parameters: None,
             link_parameters_reading: None,
             link_parameters_waiting: None,
@@ -4566,6 +4570,11 @@ impl SolveApp {
             network_prompt::update_links(self);
             return;
         }
+        // However it is spelled: run as a command it would read every level here.
+        if solidcraft_engine_app::find_command(id).is_some_and(|c| c.id == "assembly.update_all_levels") {
+            update_levels_dialog::open(self, None);
+            return;
+        }
         if id == "component.insert_design" {
             // The designs open in other tabs first, each a click away, then Browse… (#8570).
             if self.preferences.insert_lists_open_designs && !documents::other_designs(self).is_empty() {
@@ -6971,6 +6980,7 @@ impl SolveApp {
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
+        update_levels_dialog::tick(self, ctx);
         file_load::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         network_prompt::tick(self, ctx);
@@ -7706,6 +7716,7 @@ impl SolveApp {
         mesh_units::show(self, ui.ctx());
         link_parameters_dialog::show(self, ui.ctx());
         write_link_values_dialog::show(self, ui.ctx());
+        update_levels_dialog::show(self, ui.ctx());
         plugin_menu::show(self, ui.ctx());
         stand_up::show(self, ui.ctx());
         prefs_notice::show(self, ui.ctx());
@@ -7766,13 +7777,15 @@ impl SolveApp {
     }
 
     /// Whether the host can close: an export the person's quit waits for is on disk (the window stays, with
-    /// its progress and Cancel); queued view preferences have reached disk, or quitting has
+    /// its progress and Cancel); Update All Levels, told to stop, is not in the middle of a save;
+    /// queued view preferences have reached disk, or quitting has
     /// waited `view_memory::QUIT_WAIT` (10 s) for them (another process may hold their file); and
     /// what quitting does about the other programs from this installation is decided
     /// (`update::at_quit`).
     pub fn ready_to_quit(&self) -> bool {
         self.quit_requested
             && !self.quit_waits_for_export()
+            && !update_levels_dialog::saving(self)
             && crate::view_memory::quit_may_proceed(&self.quit_wait)
             && update::at_quit::settled(self)
     }

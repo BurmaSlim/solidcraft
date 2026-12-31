@@ -342,7 +342,8 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
 /// one run, so they come in as one undo step (#9743); one that cannot be read holds up no other,
 /// keeps its bodies and is tried again next time.
 pub(crate) fn update_changed(app: &mut SolveApp) {
-    if app.docs.keep_saved_links_on_open || app.session.read_only {
+    // Update All Levels updates this design's links itself once it has saved the designs below.
+    if app.docs.keep_saved_links_on_open || app.session.read_only || crate::update_levels_dialog::will_update(app) {
         return;
     }
     let links = query_links(&mut app.session, app.preferences.update_changed_links);

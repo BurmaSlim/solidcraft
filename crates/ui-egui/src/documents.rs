@@ -4354,7 +4354,7 @@ fn batch_step(app: &mut SolveApp) {
 /// Quit this window: confirm its unsaved designs, then set `app.quit_requested` for the host.
 /// Cancel, or a Save that didn't save, stays open.
 pub fn request_quit(app: &mut SolveApp) {
-    if app.file_picker_busy() || app.docs.closing_busy.is_some() {
+    if app.file_picker_busy() || app.docs.closing_busy.is_some() || crate::update_levels_dialog::quits_later(app) {
         return;
     }
     // Someone is here to answer: the background programs at work are asked about.

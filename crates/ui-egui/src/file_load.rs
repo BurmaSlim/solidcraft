@@ -70,6 +70,9 @@ pub enum Kind {
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
+    /// Update All Levels (`assembly.update_all_levels`): the preview, or the write of one, on the
+    /// request's own copy of the design, which is never adopted ([`crate::update_levels_dialog`]).
+    UpdateLevels,
     /// Read a point cloud's file again (`pointcloud.reload`, with the request's `cloud`).
     ReloadCloud,
 }
@@ -78,7 +81,7 @@ impl Kind {
     /// An export: it runs on a copy of the design, never adopts the worker's session, and once it has
     /// published its file it is finished, whatever a late Cancel says.
     fn exports(&self) -> bool {
-        matches!(self, Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. })
+        matches!(self, Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. } | Kind::UpdateLevels)
     }
 }
 
@@ -156,6 +159,8 @@ pub struct Request {
     /// Whether this queued request belongs to a confined caller acting on the active design, so
     /// `start` re-checks the shown design's path against `scope` before running (#26031).
     pub confined_active_design: bool,
+    /// [`Kind::UpdateLevels`]: the copy it runs on. With it the request belongs to no tab.
+    pub(crate) copy: Option<Box<Session>>,
     /// Control-channel cancellation ticket so `control.cancel` / disconnect can stop this load.
     pub(crate) ticket: Option<Arc<solidcraft_control::Ticket>>,
 }
@@ -206,6 +211,7 @@ impl Request {
             choose_configuration: false,
             configuration_document: None,
             confined_active_design: false,
+            copy: None,
             ticket: None,
         }
     }
@@ -289,6 +295,7 @@ impl Request {
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
             Kind::Export { command, .. } => (command, self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
+            Kind::UpdateLevels => ("assembly.update_all_levels", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
     }
@@ -828,6 +835,22 @@ impl FileLoad {
         &self.queued
     }
 
+    /// Whether the request `serial` is still to end.
+    pub(crate) fn pending(&self, serial: u64) -> bool {
+        self.queued.iter().chain(self.running.iter().chain(&self.waiting).map(|r| &r.request)).any(|r| r.serial == serial)
+    }
+    /// Take the request `serial` off the queue, or tell its worker to stop.
+    pub(crate) fn cancel_serial(&mut self, serial: u64) {
+        if let Some(at) = self.queued.iter().position(|q| q.serial == serial) {
+            self.cancel_queued(at);
+        } else if let Some(r) = self.running.as_ref().filter(|r| r.request.serial == serial) {
+            r.progress.cancel();
+        }
+    }
+    /// How far the running request `serial` is: its item, and whether it was told to stop.
+    pub(crate) fn progress_of(&self, serial: u64) -> Option<(Option<(String, usize, usize)>, bool)> {
+        self.running.as_ref().filter(|r| r.request.serial == serial).map(|r| (r.progress.item(), r.cancelled()))
+    }
     pub(crate) fn cancel_queued(&mut self, index: usize) {
         if let Some(q) = self.queued.remove(index) {
             self.drop_warm(q.serial);
@@ -915,7 +938,7 @@ fn steps(r: &Running) -> Option<(usize, usize)> {
     if let Some(p) = browser_progress(r) {
         return Some((p.done, p.total));
     }
-    if (r.request.kind == Kind::UpdateLinks || r.request.sheet_batch.is_some())
+    if (matches!(r.request.kind, Kind::UpdateLinks | Kind::UpdateLevels) || r.request.sheet_batch.is_some())
         && let Some((_, i, n)) = r.progress.item()
     {
         return Some((i, n));
@@ -1183,6 +1206,8 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 }
                 r
             }
+            // It saves files beside the open one.
+            Kind::UpdateLevels => return Err(tr!("ui.update_levels.desktop").into()),
             Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet => {
                 if request.sheet_batch.is_some() {
                     return Err(tr!("drawing_export.batch_requires_folder").into());
@@ -1328,7 +1353,7 @@ fn export_landed(app: &mut SolveApp, request: &Request, said: Vec<String>, r: Re
 pub(crate) fn queue(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
     // One for a given saved design (`design`) is dropped when that design isn't shown; the
     // others wait for their tab.
-    if !matches!(request.kind, Kind::Open | Kind::Recover { .. }) && request.tab.is_none() && request.design.is_none() {
+    if !matches!(request.kind, Kind::Open | Kind::Recover { .. } | Kind::UpdateLevels) && request.tab.is_none() && request.design.is_none() {
         request.tab = Some(app.docs.active_tab());
     }
     if app.file_load.queued.len() >= crate::documents::MAX_OPEN {
@@ -1549,6 +1574,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         choose_configuration: false,
         configuration_document: None,
         confined_active_design,
+        copy: None,
         ticket: Some(Arc::clone(&req.ticket)),
     };
     req.ticket.computing(request.kind.exports());
@@ -1650,7 +1676,7 @@ fn start(app: &mut SolveApp) {
     // The first that can start: one for a design in a tab not shown waits for it.
     let shown = app.docs.active_tab();
     let Some(next) = app.file_load.queued.iter().position(|r| r.opens_own_tab() || r.tab.is_none_or(|tab| tab == shown)) else { return };
-    let Some(request) = app.file_load.queued.remove(next) else { return };
+    let Some(mut request) = app.file_load.queued.remove(next) else { return };
     if crate::control::chat_turn_cancelled(request.chat_turn.as_deref()) {
         request.answer(Err("the agent chat turn ended".into()));
         update_running_summary(&app.file_load);
@@ -1721,7 +1747,9 @@ fn start(app: &mut SolveApp) {
     let before = if insert { crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     let update = request.reads_again();
     // Drawing exports need the sheet as shown, including deferred views.
-    let mut scratch = if matches!(request.kind, Kind::ExportDxf | Kind::ExportSheet) {
+    let mut scratch = if let Some(copy) = request.copy.take() {
+        *copy
+    } else if matches!(request.kind, Kind::ExportDxf | Kind::ExportSheet) {
         app.session.scratch_as_shown()
     } else if insert || update || matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         app.session.scratch()
@@ -3215,6 +3243,17 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         return;
     }
     let Some(mut job) = running.ready.take() else { return };
+    if running.request.kind == Kind::UpdateLevels {
+        let outcome = match &job {
+            _ if running.cancelled() => Outcome::Cancelled,
+            Ok(_) => Outcome::Done,
+            Err(failure) => Outcome::Failed(failure.text.clone()),
+        };
+        crate::operations::ended(app, &format!("file:{}", running.request.serial), outcome);
+        let job = job.map(|made| (made.result, made.session.levels.and_then(|run| run.0))).map_err(|failure| failure.text);
+        crate::update_levels_dialog::landed(app, running.request.serial, job, running.cancelled());
+        return;
+    }
     if app.file_load.warm.as_ref().is_some_and(|(serial, _)| *serial == running.request.serial) {
         app.file_load.warm = None;
     }
@@ -3322,6 +3361,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     } else if let Some(f) = r.as_ref().ok().and_then(|v| v["failed"].as_array()).and_then(|f| f.first()) {
                         let (name, why) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
                         app.set_localized_status(format!("{name}: {}", crate::i18n::tr_diagnostic(why)), true);
+                    }
+                    if let Ok(reply) = &r {
+                        crate::update_levels_dialog::own_updated(app, request.serial, reply);
                     }
                     // What the file's reading left out is said too.
                     if let Some(w) =
@@ -3661,7 +3703,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // or no room for it in the view. The panel is laid out after this decision, so the last frame's
     // `panel_drew` says whether it had room (true until the first frame: the default panel fits).
     let panel_shows = !app.home.open && app.preferences.operations_panel && app.operations.panel_drew;
-    app.file_load.card_shown = app.preferences.file_operations_wait || !panel_shows;
+    app.file_load.card_shown = (app.preferences.file_operations_wait || !panel_shows) && !crate::update_levels_dialog::shows_progress(app);
     if browser_preview(app) && !app.preferences.file_operations_wait {
         app.file_load.card_shown = false;
         if let Some(p) = app.file_load.running.as_ref().and_then(browser_progress) {
@@ -3766,6 +3808,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::Export { .. } => "cmd.file_export",
             Kind::ExportSheet => "drawing_export.exporting",
             Kind::UpdateLinks => "file_load.updating_links",
+            Kind::UpdateLevels => "cmd.assembly_update_all_levels",
             Kind::ChangeConfiguration => "insert_design.changing_configuration",
             Kind::ReloadCloud => "file_load.reloading_cloud",
         })
@@ -3775,7 +3818,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Open => "open",
         Kind::Recover { .. } => "restore",
         Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. } => "export",
-        Kind::UpdateLinks | Kind::ChangeConfiguration => "update",
+        Kind::UpdateLinks | Kind::UpdateLevels | Kind::ChangeConfiguration => "update",
         Kind::ReloadCloud => "import",
     };
     let (closed, action) = ui_kit::Window::new(card_id, icon, title)

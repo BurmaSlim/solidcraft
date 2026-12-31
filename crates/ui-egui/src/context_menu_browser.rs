@@ -17,6 +17,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::network_prompt::update_links(app);
             }
         }
+        "assembly.update_all_levels" => crate::update_levels_dialog::open(app, id_of(p, "component")),
         "parts.resize" => {
             if let Some(component) = id_of(p, "component") {
                 crate::dialogs_part_size::open(app, component);

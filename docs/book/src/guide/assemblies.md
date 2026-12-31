@@ -891,6 +891,8 @@ from the open design: each design below it that links other designs, and whose l
 updated and saved, deepest first; then the open design updates its own links, in one undo step that
 leaves the saved files as they are. `steps` gives each design's `status` and why: one open elsewhere,
 in a loop of links, or changed during the run is left out, and those above it are held back.
+In the window, **Update All Levels…** (Insert tab, or a linked component's menu) shows that list first
+and saves nothing until **Update and Save**.
 
 A linked design that has components of its own can come in as a **linked subassembly**. As
 shipped, **Insert Design** puts all its bodies into the one linked component. Tick **Keep its

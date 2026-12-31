@@ -2934,6 +2934,12 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     if app.tree.links.get(id).is_some_and(|link| link.state == crate::browser_links::LinkState::Changed) {
         own.push(cmd(app, "component.update_links", "Update Links").with(json!({"component": id})));
     }
+    // A change two levels down marks no component, so it is offered on every linked one.
+    let links_design = |id: u64| doc.links.get(&id).is_some_and(|link| link.is_design() && !link.path.is_empty());
+    if links_design(id) || id == 0 && doc.links.keys().any(|c| links_design(*c)) {
+        let params = if id == 0 { json!({}) } else { json!({"component": id}) };
+        own.push(act("assembly.update_all_levels", &format!("{}…", tr!("cmd.assembly_update_all_levels")), "update").with(params));
+    }
     own.extend(own_design);
     if id == 0 {
         own.push(cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })).on(!bodies.is_empty()));

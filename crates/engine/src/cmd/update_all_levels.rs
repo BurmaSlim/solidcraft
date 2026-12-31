@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcraft_doc::progress::{Progress, cancelled, watch};
+use solidcraft_doc::progress::{Progress, cancelled, outer_item, watch};
 use solidcraft_doc::{DesignLink, Document};
 use solidcraft_io::design_lock::FileStamp;
 use solidcraft_io::safe_write::backup_path;
@@ -468,9 +468,16 @@ impl Levels {
     fn run(&mut self, write: bool) -> Result<()> {
         let previewed = std::mem::take(&mut self.steps);
         let mut done: HashMap<usize, LevelStatus> = HashMap::new();
+        let planned = previewed.iter().filter(|p| p.status == LevelStatus::Planned).count();
+        let (mut nth, count) = (0, if write { planned } else { self.order.len() });
         for (n, at) in self.order.clone().into_iter().enumerate() {
             let kept = previewed.get(n).filter(|p| p.status != LevelStatus::Planned).cloned();
-            let step = kept.map_or_else(|| self.step(at, &done, write), Ok)?;
+            let step = if let Some(kept) = kept {
+                kept
+            } else {
+                nth += 1;
+                outer_item(&name(&self.walk.levels[at].path), nth - 1, count, || self.step(at, &done, write))?
+            };
             if !write {
                 let lists = [&step.updated, &step.unchanged, &step.warnings].into_iter().flatten();
                 self.budget.take(0, lists.chain([&step.path, &step.chain]).chain(&step.why).map(String::len).sum())?;

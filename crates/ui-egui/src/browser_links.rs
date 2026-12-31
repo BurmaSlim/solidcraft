@@ -144,6 +144,11 @@ impl LinkBadges {
         self.shown.get(&component)
     }
 
+    /// Look at the files again, beside the window.
+    pub(crate) fn ask_again(&mut self) {
+        self.again = true;
+    }
+
     fn is_current(&self, session: &Session) -> bool {
         self.asked.as_ref().is_some_and(|(path, links)| *path == session.path && *links == session.doc.links)
     }

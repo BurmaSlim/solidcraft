@@ -30,6 +30,8 @@ pub struct Progress {
     /// The item a command works through one at a time (the linked design Update Links reads
     /// again): its name, its place and how many there are ([`item`]).
     item: std::sync::Mutex<Option<(String, usize, usize)>>,
+    /// The item of a command that runs others, shown in place of theirs ([`outer_item`]).
+    outer: std::sync::Mutex<Option<(String, usize, usize)>>,
     /// Importer name and whether it is preparing its component rather than converting.
     importer: std::sync::Mutex<Option<(String, bool)>>,
     /// When the importer began, preparing included: how long a plugin import has run.
@@ -64,6 +66,7 @@ impl Default for Progress {
             work_done: AtomicUsize::new(0),
             work_total: AtomicUsize::new(0),
             item: std::sync::Mutex::new(None),
+            outer: std::sync::Mutex::new(None),
             importer: std::sync::Mutex::new(None),
             importer_since: std::sync::Mutex::new(None),
             partial_wanted: AtomicBool::new(false),
@@ -129,9 +132,11 @@ impl Progress {
         self.importer().and(self.importer_since.lock().ok().and_then(|since| *since)).map(|since| since.elapsed())
     }
 
-    /// The item being worked on, as [`item`] reported it: (name, index from 0, count).
+    /// The item being worked on, as [`outer_item`] or else [`item`] reported it: (name, index
+    /// from 0, count).
     pub fn item(&self) -> Option<(String, usize, usize)> {
-        self.item.lock().ok().and_then(|i| i.clone())
+        let read = |slot: &std::sync::Mutex<Option<(String, usize, usize)>>| slot.lock().ok().and_then(|i| i.clone());
+        read(&self.outer).or_else(|| read(&self.item))
     }
 }
 
@@ -146,6 +151,21 @@ pub fn item(current: Option<(&str, usize, usize)>) {
             *i = current.map(|(name, index, count)| (name.to_string(), index.min(count), count));
         }
     });
+}
+
+/// Run `f`, one item of a command that runs others: a watcher is told of this item, not of those
+/// the commands in `f` report.
+pub fn outer_item<R>(name: &str, index: usize, count: usize, f: impl FnOnce() -> R) -> R {
+    let progress = current();
+    let set = |item| {
+        if let Some(mut outer) = progress.as_ref().and_then(|p| p.outer.lock().ok()) {
+            *outer = item;
+        }
+    };
+    set(Some((name.to_string(), index, count)));
+    let result = f();
+    set(None);
+    result
 }
 
 /// Report the importer worker's stage without disturbing linked-design or kernel progress.
@@ -401,6 +421,21 @@ mod tests {
         });
         assert_eq!(p.features(), (5, 5));
         assert!(!begin(1).step(0), "the watch ends with its scope");
+    }
+
+    #[test]
+    fn an_outer_item_is_shown_in_place_of_the_items_inside_it() {
+        let p = Arc::new(Progress::default());
+        watch(p.clone(), || {
+            outer_item("housing.sc", 1, 3, || {
+                item(Some(("drawer", 0, 1)));
+                assert_eq!(p.item(), Some(("housing.sc".into(), 1, 3)));
+                item(None);
+                assert_eq!(p.item(), Some(("housing.sc".into(), 1, 3)));
+            });
+            item(Some(("after", 1, 2)));
+            assert_eq!(p.item(), Some(("after".into(), 1, 2)));
+        });
     }
 
     /// A cancelled evaluation begins no feature after the one stopped: its work, how far it got,

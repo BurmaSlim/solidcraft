@@ -285,7 +285,7 @@ pub const SECTIONS: &[Section] = &[
         promoted: 3,
         ids: &["parts.fastener", "parts.library", "parts.resize", "gear.insert", "parts.insert", "gear.edit", "pulley.insert", "generator.insert"],
     },
-    Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link"] },
+    Section { tab: "INSERT", panel: "LINKS", promoted: 3, ids: &["component.update_links", "assembly.update_all_levels", "component.break_link"] },
     // Notes (#1631) sit with Measure: both mark up the model where you point, for review.
     Section {
         tab: "INSPECT",
@@ -572,6 +572,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
     ("assembly.drag_scope", "Drag"),
+    ("assembly.update_all_levels", "All Levels"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),
