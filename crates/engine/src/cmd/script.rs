@@ -700,7 +700,7 @@ script_fields! {
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials, measurements,
+        bend_notes, plugin_screens, file_materials, measurements, written_from,
     ],
     other: [
         // File, load, naming and allocation state.
@@ -796,6 +796,7 @@ fn timeline_steps(
         (doc.bend_notes.is_empty(), "bend notes (sheet.bend_notes.add)"),
         (doc.plugin_screens.is_empty(), "live-canvas plugin screens (plugin.screen)"),
         (doc.file_materials.is_empty(), "materials the imported files gave their bodies"),
+        (doc.written_from.is_empty(), "the record of which designs wrote a parameter's value (component.write_link_values)"),
     ] {
         if !empty {
             omitted.push(what.to_string());

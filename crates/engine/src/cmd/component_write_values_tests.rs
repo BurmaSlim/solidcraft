@@ -1369,11 +1369,15 @@ fn a_write_keeps_the_version_it_replaces_and_the_files_own_format() {
     let container = |path: &Path| solidcraft_io::is_design_container(&std::fs::read(path).unwrap());
     assert_eq!((container(&plain), container(&packed)), (false, true));
     let mut s = master(&dir, &[(&plain, "Plain"), (&packed, "Packed")], "7 mm");
+    assert!(opened(&plain).doc.written_from.is_empty(), "a design never written names no one");
     for value in ["7 mm", "9 mm"] {
         run(&mut s, "parameters.change", json!({"name": "value", "expression": value}));
         let before = disk(&[plain.clone(), packed.clone()]);
         assert_eq!(states(&write(&mut s, json!({}))), ["saved", "saved"]);
         assert_eq!((container(&plain), container(&packed)), (false, true), "each keeps its format");
+        for path in [&plain, &packed] {
+            assert_eq!(opened(path).doc.written_from["h"], ["master"], "kept in either format");
+        }
         for (path, before) in [&plain, &packed].into_iter().zip(before) {
             assert_eq!(std::fs::read(backup(path)).ok(), before[0], "the version just before");
             assert_eq!(opened(path).doc.own_parameter_values().get("h").map(String::as_str), Some(value));
@@ -1416,10 +1420,12 @@ fn a_kept_link_a_missing_record_and_a_formula_leave_their_file_out_and_a_healthy
     assert_eq!(row(&done, "formula.sc")["reason"], "not_as_passed", "{done}");
     assert!(row(&done, "formula.sc")["detail"].as_str().unwrap().contains("`h` would be 5 mm"), "{done}");
     assert_eq!(std::fs::read(&kept).unwrap(), original);
+    assert!(opened(&formula).doc.written_from.is_empty(), "a file left out names no one");
     // A formula that already agrees beside a changed input: the input is written, the formula stays one.
     run(&mut s, "component.link_parameters", json!({"component": "Formula", "set": {"w": "value - 1 mm", "h": "value"}}));
     assert_eq!(row(&write(&mut s, json!({"component": "Formula"})), "formula.sc")["state"], "saved");
     assert_eq!(opened(&formula).doc.param("h").map(|p| p.expr.as_str()), Some("w + 1 mm"));
+    assert_eq!(opened(&formula).doc.written_from, [("w".to_owned(), vec!["master".to_owned()])].into(), "the one that agreed names no one");
     // Cancel before anything is prepared, for a preview and a write alike.
     let progress = Arc::new(solidcraft_doc::progress::Progress::default());
     progress.cancel();
@@ -1949,6 +1955,9 @@ fn three_levels_are_written_each_holding_the_one_below_as_it_is_saved() {
     std::fs::write(&leaf, &leaf_bytes).unwrap();
     let done = write(&mut s, json!({}));
     assert_eq!(states(&done), ["saved"; 3], "{done}");
+    for (file, from) in [(&mid, "master"), (&low, "mid"), (&leaf, "low")] {
+        assert_eq!(opened(file).doc.written_from["h"], [from], "{file:?} names the design that links it");
+    }
     for (owner, file) in [(&mid, &low), (&low, &leaf)] {
         let opened = opened(owner);
         let inner = opened.doc.links.values().next().unwrap();
@@ -1959,6 +1968,28 @@ fn three_levels_are_written_each_holding_the_one_below_as_it_is_saved() {
     let changed = run(&mut s, "parameters.change", json!({"name": "value", "expression": "12 mm"}));
     let warned = changed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|w| w.contains("changed"));
     assert!(!warned && all_at(&heights(&s), 24.0), "the next edit drives every level: {changed} {:?}", heights(&s));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Each parameter written names the designs whose links passed its value, sorted, each once; a later write from another design names
+/// that one instead.
+#[test]
+fn a_written_parameter_names_every_design_that_passed_it_until_another_write() {
+    let dir = folder("named");
+    let [leaf, b, a] = ["leaf.sc", "b.sc", "a.sc"].map(|f| dir.join(f));
+    save_part(&leaf, "h", "5 mm", &[]);
+    passing(&b, "5 mm", &leaf, "h");
+    passing(&a, "5 mm", &leaf, "h");
+    let mut s = master(&dir, &[(&a, "A"), (&b, "B")], "8 mm");
+    assert_eq!(states(&write(&mut s, json!({}))), ["saved"; 3]);
+    let names = |path: &Path| opened(path).doc.written_from["h"].clone();
+    assert_eq!((names(&leaf), names(&a)), (vec!["a".to_owned(), "b".to_owned()], vec!["master".to_owned()]));
+    let mut top = Session::default();
+    run(&mut top, "parameters.add", json!({"name": "value", "expression": "9 mm"}));
+    run(&mut top, "component.insert_design", json!({"path": leaf, "name": "Leaf", "parameter_expressions": {"h": "value"}}));
+    run(&mut top, "file.save", json!({"path": dir.join("top.sc")}));
+    assert_eq!(states(&write(&mut top, json!({}))), ["saved"]);
+    assert_eq!(names(&leaf), ["top"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

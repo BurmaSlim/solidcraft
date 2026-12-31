@@ -869,7 +869,7 @@ fn prepare_each(s: &Session, nodes: &mut [Node], facts: &mut [FileFacts], edges:
             && free
             && let Some(read) = &nodes[at].read
         {
-            let (prepared, session) = prepare_file(read, &changes(f), &builds(f), s.validation());
+            let (prepared, session) = prepare_file(read, &changes(f), &builds(f), &passed_from(s, f), s.validation());
             f.prepared = Some(prepared);
             nodes[at].prepared = session;
         }
@@ -981,6 +981,21 @@ fn builds(f: &FileFacts) -> Vec<(Vec<(String, String)>, bool)> {
     sets.into_iter().filter(|(set, _)| !set.is_empty()).collect()
 }
 
+/// The designs that pass each parameter of `f`: for each placement that asks a value of it, the name of the design that holds the
+/// placement (its file's name without the extension; the open design's file, or its name when it has none), sorted, each once.
+fn passed_from(s: &Session, f: &FileFacts) -> BTreeMap<String, Vec<String>> {
+    let stem = |path: &str| Path::new(path).file_stem().map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
+    let open = s.path.as_deref().map_or_else(|| s.doc.name.clone(), stem);
+    let mut from: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for p in &f.placements {
+        let owner = p.owner.as_deref().map_or_else(|| open.clone(), stem);
+        for name in p.asked.keys() {
+            from.entry(name.clone()).or_default().insert(owner.clone());
+        }
+    }
+    from.into_iter().map(|(name, owners)| (name, owners.into_iter().collect())).collect()
+}
+
 /// Why a placement builds `doc`, a file as it would be written, differently, for each set of values in `builds`. As a link
 /// build does: the values it passes (a generator's too) within the limits the part declares, with its rules' drives and suppressions
 /// (`set_parameters_within_limits`), which the file's own edit runs only for a rule enforced on edit. It differs when its rules change
@@ -1029,6 +1044,7 @@ fn prepare_file(
     read: &Read,
     changes: &[WriteChange],
     builds: &[(Vec<(String, String)>, bool)],
+    from: &BTreeMap<String, Vec<String>>,
     validation: solidcraft_kernel::Validation,
 ) -> (Prepared, Option<Session>) {
     let mut session = match opened(read, validation) {
@@ -1043,6 +1059,12 @@ fn prepare_file(
     let bodiless = || super::session_bodies(&session, &read.file.display().to_string(), false, false).err().map(|e| e.to_string());
     let fails =
         changed.err().map(|e| e.to_string()).or_else(|| kept.into_iter().next()).or_else(|| failing(&session)).or_else(bodiless).or_else(refused);
+    // After the change, which takes away what an earlier write set: each parameter written now names who passed its value.
+    for c in changes.iter().filter(|_| fails.is_none()) {
+        if let Some(owners) = from.get(&c.name) {
+            session.doc_mut().written_from.insert(c.name.clone(), owners.clone());
+        }
+    }
     let evaluated = session.doc.own_parameter_values();
     #[cfg(test)]
     assert!(!PANIC_PREPARING.with(std::cell::Cell::get), "a test's panic");

@@ -1409,6 +1409,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         param_name_log: _,
         remade_log: _,
         newer_file: _,
+        written_from: _,
         render,
         format,
         format_pending,

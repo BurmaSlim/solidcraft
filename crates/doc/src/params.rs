@@ -1190,6 +1190,46 @@ impl Document {
         Ok(())
     }
 
+    /// After a change from `before`, what Write Values wrote stays only on the user parameters whose
+    /// expression and unit are as they were, under the same name: one renamed loses it, one whose
+    /// expression only follows a rename keeps it. Returns what went, each by the name it had before,
+    /// for parameters still there; a deleted one takes its names with it. The first is what stays.
+    pub fn settle_written_from(&self, before: &Document) -> (BTreeMap<String, Vec<String>>, Vec<(String, Vec<String>)>) {
+        let mut kept = BTreeMap::new();
+        let mut cleared = Vec::new();
+        if self.written_from.is_empty() {
+            return (kept, cleared);
+        }
+        let users = |d: &Document| -> BTreeMap<String, (String, String)> {
+            d.params.iter().filter(|p| !p.model).map(|p| (p.name.clone(), (p.expr.trim().to_owned(), p.unit.clone()))).collect()
+        };
+        let names = |d: &Document| -> BTreeSet<String> {
+            d.params.iter().map(|p| p.name.clone()).chain(d.features.iter().flat_map(|f| f.param_names.iter().cloned())).collect()
+        };
+        let (was, now, (all_was, all_now)) = (users(before), users(self), (names(before), names(self)));
+        let gone: Vec<&String> = all_was.difference(&all_now).collect();
+        let came: Vec<&String> = all_now.difference(&all_was).collect();
+        let renamed = match (gone.as_slice(), came.as_slice()) {
+            ([old], [new]) => Some((old.as_str(), new.as_str())),
+            _ => None,
+        };
+        for (name, from) in &self.written_from {
+            let same = match (was.get(name), now.get(name)) {
+                (Some((e, u)), Some((later, unit))) => {
+                    u == unit && renamed.map_or(e.clone(), |(o, n)| expr::rename_reference(e, o, n)).trim() == later
+                }
+                _ => false,
+            };
+            // A name the change brought back itself is the one a design put back as recorded has (undo, a study played back).
+            if now.contains_key(name) && (same || before.written_from.get(name) != Some(from)) {
+                kept.insert(name.clone(), from.clone());
+            } else if now.contains_key(name) || renamed.is_some_and(|(old, _)| old == name) {
+                cleared.push((name.clone(), from.clone()));
+            }
+        }
+        (kept, cleared)
+    }
+
     pub fn set_favorite(&mut self, name: &str, on: bool) -> Result<()> {
         if !self.has_parameter(name) {
             return Err(DocError::Unknown(format!("parameter `{name}`")));

@@ -7782,6 +7782,23 @@ impl Session {
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
+                // The one place a parameter's written-from names go: a command that changed its
+                // expression, unit or name, from where the command started.
+                if outermost && changed && self.replacements == replacements {
+                    let (kept, cleared) = self.doc.settle_written_from(&before.doc);
+                    if kept != self.doc.written_from {
+                        let ended = self.doc.clone();
+                        self.doc_mut().written_from = kept;
+                        // A study played to here goes back to its start from the design as settled.
+                        if let Some(b) = self.study_model_baseline.as_mut().filter(|b| Arc::ptr_eq(&b.after_doc, &ended)) {
+                            b.after_doc = self.doc.clone();
+                        }
+                    }
+                    if let Some(out) = v.as_object_mut().filter(|_| !cleared.is_empty()) {
+                        let cleared: Vec<Value> = cleared.into_iter().map(|(name, from)| serde_json::json!({"name": name, "from": from})).collect();
+                        out.insert("cleared_from".into(), Value::Array(cleared));
+                    }
+                }
                 if changed && *self.doc != *before.doc && self.replacements == replacements && !matches!(spec.id, "file.save" | "file.save_as") {
                     self.commit_design_token();
                 }
@@ -10841,6 +10858,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         canvases,
         point_clouds,
         param_comments,
+        written_from,
         materials,
         file_materials,
         kept_faces,
@@ -10926,6 +10944,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *canvases == b.canvases
         && *point_clouds == b.point_clouds
         && *param_comments == b.param_comments
+        && *written_from == b.written_from
         && *materials == b.materials
         && *file_materials == b.file_materials
         && *kept_faces == b.kept_faces

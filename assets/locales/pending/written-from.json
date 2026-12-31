@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.written_from.column": "من",
+    "ui.written_from.tip": "ضبطت «كتابة القيم إلى التصميم» من {from} هذه القيمة. تغييرها هنا يجعلها خاصة بهذا التصميم حتى الكتابة التالية."
+  },
+  "de": {
+    "ui.written_from.column": "Von",
+    "ui.written_from.tip": "„Werte in Entwurf schreiben“ aus {from} hat diesen Wert gesetzt. Ändern Sie ihn hier, gehört er bis zum nächsten Schreiben diesem Entwurf."
+  },
+  "en": {
+    "ui.written_from.column": "From",
+    "ui.written_from.tip": "Write Values from {from} set this value. Changing it here makes it this design's own until the next write."
+  },
+  "he": {
+    "ui.written_from.column": "מאת",
+    "ui.written_from.tip": "כתיבת ערכים לתכנון מתוך {from} קבעה ערך זה. שינוי כאן הופך אותו לערך של תכנון זה עד הכתיבה הבאה."
+  },
+  "ja": {
+    "ui.written_from.column": "書き込み元",
+    "ui.written_from.tip": "{from} からの「設計に値を書き込む」がこの値を設定しました。ここで変更すると、次の書き込みまでこの設計自身の値になります。"
+  },
+  "ko": {
+    "ui.written_from.column": "출처",
+    "ui.written_from.tip": "{from}에서 '설계에 값 쓰기'가 이 값을 설정했습니다. 여기서 바꾸면 다음 쓰기 전까지 이 설계의 값이 됩니다."
+  },
+  "vi": {
+    "ui.written_from.column": "Từ",
+    "ui.written_from.tip": "Ghi giá trị vào thiết kế từ {from} đã đặt giá trị này. Thay đổi ở đây sẽ biến nó thành giá trị riêng của thiết kế này cho đến lần ghi tiếp theo."
+  },
+  "zh": {
+    "ui.written_from.column": "来源",
+    "ui.written_from.tip": "从 {from} “将值写入设计”设置了此值。在这里更改后，在下次写入之前它属于本设计自己的值。"
+  }
+}

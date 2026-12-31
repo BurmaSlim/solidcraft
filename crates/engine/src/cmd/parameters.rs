@@ -1011,6 +1011,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|row| {
             let mut row = ParameterRow::from(row);
+            row.written_from = s.doc.written_from.get(&row.name).cloned().unwrap_or_default();
             if include_groups && row.source == "user" {
                 row.user_group = groups.membership(&row.name);
             }

@@ -264,6 +264,10 @@ pub enum AddedValue {
 }
 
 /// What `parameters.rename` returns.
+///
+/// Like every command that takes away what Write Values wrote, it also returns `cleared_from`: a
+/// list of `{name, from}`, each parameter by its name before and the designs it named; absent when
+/// empty.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ParamRenamed {
     /// The old name.
@@ -619,6 +623,10 @@ pub struct ParamRename {
 }
 
 /// What `parameters.change` returns: one of three shapes, by what was asked.
+///
+/// Like every command that takes away what Write Values wrote, it also returns `cleared_from`: a
+/// list of `{name, from}`, each parameter by its name before and the designs it named; absent when
+/// empty.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ParamChanged {
     #[serde(flatten)]
@@ -804,6 +812,10 @@ pub struct ParameterRow {
     /// True for read-only evaluated parameters (such as driven sketch dimensions).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The designs whose links passed the value Write Values last wrote here, sorted; absent when
+    /// none did, or when something else changed it since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub written_from: Vec<String>,
 }
 
 impl From<ParamRow> for ParameterRow {
@@ -825,6 +837,7 @@ impl From<ParamRow> for ParameterRow {
             used_by: r.used_by,
             text: r.text,
             read_only: r.read_only,
+            written_from: Vec::new(),
         }
     }
 }
@@ -1155,6 +1168,10 @@ impl JsonSchema for ParamImportParams {
 }
 
 /// What `parameters.import` returns.
+///
+/// Like every command that takes away what Write Values wrote, it also returns `cleared_from`: a
+/// list of `{name, from}`, each parameter by its name before and the designs it named; absent when
+/// empty.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ParamImportResult {
     /// The names of the parameters added, in order.

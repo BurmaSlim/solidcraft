@@ -9196,6 +9196,11 @@ pub struct Document {
     /// Comments of feature-input parameters (by name).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub param_comments: std::collections::BTreeMap<String, String>,
+    /// The designs whose links passed the value Write Values last wrote to a user parameter (by
+    /// parameter name), sorted, each once. Gone once anything else changes the parameter's
+    /// expression, unit or name ([`Document::settle_written_from`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub written_from: std::collections::BTreeMap<String, Vec<String>>,
     /// Physical material per body (by body name); others use the default.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub materials: std::collections::BTreeMap<String, String>,
@@ -10018,6 +10023,7 @@ impl Document {
             canvases: Vec::new(),
             point_clouds: Vec::new(),
             param_comments: Default::default(),
+            written_from: Default::default(),
             browser_groups: Vec::new(),
             timeline_groups: Vec::new(),
             browser_order: Default::default(),
@@ -10529,6 +10535,7 @@ impl Document {
             metadata,
             params,
             user_parameter_groups,
+            written_from,
             text_params,
             features,
             marker,
@@ -10674,6 +10681,7 @@ impl Document {
             && *markup_images == other.markup_images
             && *params == other.params
             && *user_parameter_groups == other.user_parameter_groups
+            && *written_from == other.written_from
             && *text_params == other.text_params
             && *assembly == other.assembly
             && *occurrences == other.occurrences

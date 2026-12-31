@@ -1366,6 +1366,8 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let mut part = (**source).clone();
     part.name = stem.to_string();
     part.marker = None;
+    // A new design: no write set its values.
+    part.written_from.clear();
     // What was asked of the Assistant about this design is not the part file's (#33142).
     part.design_notes = Default::default();
     take_part_properties(source, comp, &mut part.metadata);

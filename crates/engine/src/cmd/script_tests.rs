@@ -512,6 +512,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         },
     );
     s.doc_mut().file_materials.insert("Body1".into(), "Steel".into());
+    s.doc_mut().written_from.insert("w".into(), vec!["master.sc".into()]);
     let r = run(&mut s, "timeline.export_script", json!({}));
     let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
     for what in [
@@ -530,6 +531,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "bend notes (sheet.bend_notes.add)",
         "live-canvas plugin screens (plugin.screen)",
         "materials the imported files gave their bodies",
+        "the record of which designs wrote a parameter's value (component.write_link_values)",
     ] {
         assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
     }

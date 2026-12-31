@@ -125,6 +125,8 @@ pub struct ParamsDialog {
     /// Closed from outside the window (its ribbon button clicked again): the next frame closes it
     /// as its close button does.
     closing: bool,
+    /// Some parameter listed was set by Write Values: the From column shows.
+    written: bool,
 }
 
 impl ParamsDialog {
@@ -191,6 +193,8 @@ struct Row {
     /// A driven dimension placed without a name (#25214): its sketch feature's id and its
     /// constraint id. It has no parameter yet, so `name` holds a key no parameter can have.
     unnamed: Option<(u64, String)>,
+    /// The designs Write Values set this value from.
+    written_from: Vec<String>,
 }
 
 impl Row {
@@ -302,6 +306,7 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
                 text: r.get("text").and_then(Value::as_str).map(str::to_string),
                 read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
                 unnamed: None,
+                written_from: r.get("written_from").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default(),
                 source,
                 user_group: r.get("user_group").and_then(Value::as_u64),
                 group,
@@ -649,6 +654,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let panel = panel.body_height(chosen_height);
     let panel = panel.width(width.min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
     let all = redesign::listed(app, &mut d);
+    // Nothing held by column place outlives a change of the columns shown: the From column comes or goes only between
+    // edits, the grids and widths with it are keyed apart (`grid_state`, `widths_key`), and the old grids forget their state.
+    if !d.grids.iter().any(|salt| ui_kit::Grid::editing(ctx, grid_state(&d, salt)).is_some()) {
+        let written = all.iter().any(|r| !r.written_from.is_empty());
+        if written != d.written {
+            d.grids.iter().for_each(|salt| ui_kit::Grid::forget(ctx, grid_state(&d, salt)));
+        }
+        d.written = written;
+    }
     let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;
     let mut live_choice = live;
@@ -1007,6 +1021,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             COMMENT => Cow::Borrowed(self.d.comments.get(&r.name).unwrap_or(&r.comment)),
             redesign::MEASURES => Cow::Borrowed(&r.measures),
             redesign::USED => Cow::Owned(r.readers.len().to_string()),
+            redesign::FROM => Cow::Owned(r.written_from.join(", ")),
             _ => Cow::Borrowed(""),
         }
     }
@@ -1112,7 +1127,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             }
             redesign::MEASURES => Some(ui_kit::text(ui, &r.measures, ui_kit::Text::MonoCell)),
             redesign::USED => Some(redesign::used_by(self.app, ui, self.d, r)),
-            ACTIONS => Some(redesign::row_menu(self.app, ui, self.d, r, self.rows)),
+            ACTIONS => {
+                // The row's menu and the comment field in it are keyed by the column, not by its place or the grid's id.
+                let scope = egui::UiBuilder::new().scope_id(egui::Id::unique(("sc_parameter_actions", self.d.opening, self.salt, &r.name)));
+                Some(ui.scope_builder(scope, |ui| redesign::row_menu(self.app, ui, self.d, r, self.rows)).inner)
+            }
             _ => None,
         }
     }
@@ -1182,6 +1201,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 }
             }
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
+            redesign::FROM if !r.written_from.is_empty() => {
+                response.clone().backing_on_hover_text(tr!("ui.written_from.tip", from = &r.written_from.join(", ")));
+            }
             _ => {}
         }
         if col == NAME && !editing && self.can_drag(r) {
@@ -1221,11 +1243,20 @@ fn unit_from(text: &str) -> Result<&'static str, String> {
 
 /// The grid state of section `salt` in this opening of the window: a new opening starts clean.
 fn grid_state(d: &ParamsDialog, salt: &str) -> egui::Id {
-    if salt.starts_with("user-group:") {
+    let id = if salt.starts_with("user-group:") {
         let document = d.listed.as_ref().map(|((id, _), _)| id.as_str());
-        return egui::Id::unique(("sc_params_grid", d.opening, document, salt));
-    }
-    egui::Id::unique(("sc_params_grid", d.opening, salt))
+        egui::Id::unique(("sc_params_grid", d.opening, document, salt))
+    } else {
+        egui::Id::unique(("sc_params_grid", d.opening, salt))
+    };
+    // A grid holds its cursor, range, edit and focus by column place: with the From column it is another grid.
+    if d.written { id.with("from") } else { id }
+}
+
+/// Where the dragged column widths are kept, by column place: one key per set of columns shown.
+fn widths_key(d: &ParamsDialog) -> egui::Id {
+    let id = columns_id().with((d.redesign.view == redesign::View::Dimensions, d.redesign.narrow));
+    if d.written { id.with("from") } else { id }
 }
 
 struct NamedBand<'a> {
@@ -1296,7 +1327,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     d.redesign.narrow = ui.available_width() < 560.0;
     let cols = redesign::column_order(d);
     let columns = redesign::columns(name_floor, unit_width, cols);
-    let column_state = columns_id().with((d.redesign.view == redesign::View::Dimensions, d.redesign.narrow));
+    let column_state = widths_key(d);
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
     ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
@@ -3608,6 +3639,116 @@ mod tests {
     fn reopen(h: &mut crate::scenario::Harness) {
         h.step(&json!({"start":"parameters.change"})).unwrap();
         h.frames(2);
+    }
+
+    /// `w` and `h` of `live_dialog` set by Write Values from `range_box`: the From column shows them. Editing `w` applies as any
+    /// edit does, with no ask; its From cell empties and `h` keeps its own. With no written parameter left the column goes.
+    #[test]
+    fn an_edit_to_a_written_parameter_applies_and_empties_its_from_cell() {
+        let mut h = live_dialog();
+        let shown = |h: &crate::scenario::Harness| redesign::column_order(h.app.params.as_ref().unwrap()).contains(&redesign::FROM);
+        let from = |h: &mut crate::scenario::Harness, n: &str| rows(&mut h.app).into_iter().find(|r| r.name == n).unwrap().written_from;
+        assert!(!shown(&h), "no From column without a written parameter");
+        h.app.session.doc_mut().written_from = [("w", "range_box"), ("h", "range_box")].map(|(n, f)| (n.into(), vec![f.into()])).into();
+        h.app.session.revision += 1;
+        h.frames(2);
+        assert!(shown(&h) && from(&mut h, "w") == ["range_box"]);
+        hold(&mut h, "w", "30 mm");
+        h.frames(2);
+        assert_eq!((expression(&h, "w").as_str(), from(&mut h, "w"), from(&mut h, "h")), ("30 mm", vec![], vec!["range_box".to_owned()]));
+        assert!(shown(&h) && h.app.params.is_some(), "the window stays as after any edit");
+        // The command the window ran names what it cleared: undone and run again as the window sends it.
+        h.app.run("edit.undo", json!({})).unwrap();
+        let reply = h.app.run("parameters.change", json!({"name": "w", "expression": "30 mm"})).unwrap();
+        assert_eq!(reply["cleared_from"], json!([{"name": "w", "from": ["range_box"]}]));
+        hold(&mut h, "h", "25 mm");
+        h.frames(2);
+        assert!(h.app.session.doc.written_from.is_empty() && !shown(&h), "no written parameter left: no From column");
+        // The last name going while another row's comment is typed keeps the column until the comment goes in.
+        h.app.session.doc_mut().written_from.insert("w".into(), vec!["range_box".into()]);
+        h.app.session.revision += 1;
+        h.frames(2);
+        escape_type(&mut h, "param:comment:h", "kept");
+        h.app.run("parameters.change", json!({"name": "w", "expression": "40 mm"})).unwrap();
+        h.frames(2);
+        assert!(shown(&h), "the column stays while the comment is open");
+        h.step(&json!({"click": {"handle": "dialog:Filter"}})).unwrap();
+        h.frames(2);
+        assert_eq!((h.app.session.doc.param("h").map(|p| p.comment.as_str()), shown(&h)), (Some("kept"), false));
+    }
+
+    /// A column that comes or goes moves the columns after it, and the grid holds its cursor and range by column place: no
+    /// such state outlives the change. Here Fill Down on the only written row's Unit clears its name and the From column goes;
+    /// a second Fill Down must not land on Comment, the column that moved into Unit's place.
+    #[test]
+    fn a_fill_down_that_hides_the_from_column_leaves_the_comment_alone() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, unit) in [("a", "cm"), ("b", "mm")] {
+            h.app.run("parameters.add", json!({"name": name, "expression": "1", "unit": unit, "comment": format!("note {name}")})).unwrap();
+        }
+        h.app.session.doc_mut().written_from.insert("b".into(), vec!["top".into()]);
+        h.step(&json!({"start": "parameters.change"})).unwrap();
+        h.app.params.as_mut().unwrap().redesign.ranges = true;
+        h.frames(3);
+        let keys =
+            json!([{"click": {"handle": "grid:user:b:value"}}, {"key": "ArrowRight"}, {"key": "ArrowRight"}, {"key": "ArrowUp", "shift": true}]);
+        h.run(&keys).unwrap();
+        h.run(&json!([{"key": "D", "cmd": true}])).unwrap();
+        h.frames(2);
+        let b = |h: &crate::scenario::Harness| h.app.session.doc.param("b").map(|p| (p.unit.clone(), p.comment.clone())).unwrap();
+        assert_eq!((b(&h), h.app.session.doc.written_from.is_empty()), (("cm".into(), "note b".into()), true), "Fill Down set the unit");
+        assert!(!redesign::column_order(h.app.params.as_ref().unwrap()).contains(&redesign::FROM));
+        h.run(&json!([{"key": "D", "cmd": true}])).unwrap();
+        h.frames(2);
+        assert_eq!(b(&h), ("cm".into(), "note b".into()), "the second Fill Down changes no comment");
+    }
+
+    /// The same class by keyboard focus: with the cursor on the written row's Unit, a command clears the last name and a paste
+    /// arrives in the frame the From column goes. It must not land on a cell the user did not aim at (here row `a`'s name and expression).
+    #[test]
+    fn a_paste_as_the_from_column_goes_lands_on_no_other_row() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, unit) in [("a", "cm"), ("b", "mm")] {
+            h.app.run("parameters.add", json!({"name": name, "expression": "1", "unit": unit})).unwrap();
+        }
+        h.app.session.doc_mut().written_from.insert("b".into(), vec!["top".into()]);
+        h.step(&json!({"start": "parameters.change"})).unwrap();
+        h.app.params.as_mut().unwrap().redesign.ranges = true;
+        h.frames(3);
+        h.run(&json!([{"click": {"handle": "grid:user:b:value"}}, {"key": "ArrowRight"}, {"key": "ArrowRight"}])).unwrap();
+        h.app.run("parameters.change", json!({"name": "b", "expression": "2"})).unwrap();
+        h.app.synthetic.push(egui::Event::Paste("cm\trevision_b\t20".into()));
+        let with_from = widths_key(h.app.params.as_ref().unwrap());
+        h.frames(2);
+        assert_ne!(with_from, widths_key(h.app.params.as_ref().unwrap()), "widths dragged with From are kept apart from those without");
+        assert!(h.app.session.doc.written_from.is_empty() && h.app.session.doc.param("revision_b").is_none());
+        assert_eq!(h.app.session.doc.param("a").map(|p| p.expr.as_str()), Some("1"), "row a keeps its name and expression");
+    }
+
+    /// The same class by a row's popup: in a narrow window the Actions menu holds a comment field. A command clears the last name
+    /// while a comment is typed there; the From column goes, and the comment must still go in when the field is left.
+    #[test]
+    fn a_comment_typed_in_the_row_menu_is_kept_as_the_from_column_goes() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for name in ["a", "b"] {
+            h.app.run("parameters.add", json!({"name": name, "expression": "1 mm"})).unwrap();
+        }
+        h.app.session.doc_mut().written_from.insert("b".into(), vec!["top".into()]);
+        h.call("ui.resize", json!({"width": 640, "height": 1000}));
+        h.ctx.data_mut(|data| data.insert_persisted(egui::Id::unique("sc_params_width"), 520.0_f32));
+        h.step(&json!({"start": "parameters.change"})).unwrap();
+        h.frames(4);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.redesign.narrow && d.written));
+        h.run(&json!([{"click": {"handle": "param:menu:a"}}, {"click": {"handle": "param:menu_comment:a"}}, {"text": "kept"}])).unwrap();
+        h.app.run("parameters.change", json!({"name": "b", "expression": "2 mm"})).unwrap();
+        h.frames(2);
+        h.run(&json!([{"click": {"handle": "dialog:Filter"}}, {"click": {"handle": "dialog:OK"}}])).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.written_from.is_empty());
+        assert_eq!(h.app.session.doc.param("a").map(|p| p.comment.as_str()), Some("kept"));
     }
 
     #[test]

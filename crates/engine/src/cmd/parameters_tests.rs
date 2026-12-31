@@ -2961,6 +2961,192 @@ fn driven_dimension_parameter_rejects_cycles_forward_refs_and_mutations() {
     assert!(fwd_err.contains("forward reference"), "{fwd_err}");
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum After {
+    Kept,
+    Cleared,
+    Removed,
+}
+
+/// A design with `a` (10 mm) and `c` (`b * 2`) set by Write Values from `top`, `b` (4 mm) not, and boxes `a` and `b` high.
+fn written() -> Session {
+    let mut s = Session::default();
+    for (name, e) in [("a", "10 mm"), ("b", "4 mm"), ("c", "b * 2")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": e}));
+    }
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "a"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": "b"}));
+    s.doc_mut().written_from = [("a", "top"), ("c", "top")].map(|(n, f)| (n.to_owned(), vec![f.to_owned()])).into();
+    s
+}
+
+/// A feature input whose expression is just `p`.
+fn input_of(s: &mut Session, p: &str) -> String {
+    let rows = run(s, "parameters.list", json!({}))["parameters"].as_array().cloned().unwrap_or_default();
+    rows.iter().find(|r| r["expression"] == p && r["source"] != "user").map_or(String::new(), |r| r["name"].to_string().replace('"', ""))
+}
+
+/// Every path in `rows`, run as commands, on a parameter Write Values set (`a`) and on one it did not (`b`): the names stay exactly
+/// when the parameter's expression, unit and name end as they were, a reply names what it took away, a parameter that never had names
+/// gains none, and one whose expression only follows a rename (`c`) keeps its own. A design put back as recorded (undo, a study played
+/// back) has its names again, and no code outside a command sets a parameter in a place `SETTERS_OUTSIDE_COMMANDS` does not list.
+#[test]
+fn what_write_values_set_goes_exactly_when_the_parameter_ends_changed() {
+    type Run = fn(&mut Session, &str, &str) -> Value;
+    let rows: [(&str, Run, After); 17] = [
+        ("change", |s, p, _| run(s, "parameters.change", json!({"name": p, "expression": "12 mm"})), After::Cleared),
+        ("change to the same text", |s, p, v| run(s, "parameters.change", json!({"name": p, "expression": v})), After::Kept),
+        ("change the unit", |s, p, v| run(s, "parameters.change", json!({"name": p, "expression": v, "unit": "cm"})), After::Cleared),
+        ("change many", |s, p, _| run(s, "parameters.change", serde_json::json!({"changes": {p: "13 mm"}})), After::Cleared),
+        (
+            "`p = …` on an input",
+            |s, p, _| {
+                let input = input_of(s, p);
+                run(s, "parameters.change", json!({"name": input, "expression": format!("{p} = 14 mm")}))
+            },
+            After::Cleared,
+        ),
+        ("rename", |s, p, _| run(s, "parameters.rename", json!({"name": p, "new_name": format!("{p}2")})), After::Cleared),
+        ("change the name", |s, p, _| run(s, "parameters.change", json!({"name": p, "new_name": format!("{p}2")})), After::Cleared),
+        (
+            "import",
+            |s, p, _| run(s, "parameters.import", json!({"text": serde_json::json!([{"name": p, "expression": "15 mm"}]).to_string()})),
+            After::Cleared,
+        ),
+        (
+            "import ending as it was",
+            |s, p, v| {
+                let rows = serde_json::json!([{"name": p, "expression": "1 mm"}, {"name": p, "expression": v}]);
+                run(s, "parameters.import", json!({"text": rows.to_string()}))
+            },
+            After::Kept,
+        ),
+        (
+            "delete",
+            |s, p, _| {
+                let input = input_of(s, p);
+                run(s, "parameters.change", json!({"name": input, "expression": "5 mm"}));
+                s.execute("parameters.delete", &json!({"name": p})).unwrap_or_default()
+            },
+            After::Removed,
+        ),
+        (
+            "comment and favourite",
+            |s, p, _| {
+                run(s, "parameters.comment", json!({"name": p, "comment": "note"}));
+                run(s, "parameters.favorite", json!({"name": p}))
+            },
+            After::Kept,
+        ),
+        (
+            "configuration row",
+            |s, p, _| {
+                run(s, "config.configure", json!({"params": [p]}));
+                run(s, "config.row", serde_json::json!({"name": "R", "values": {p: "16 mm"}}));
+                run(s, "config.activate", json!({"row": "R"}))
+            },
+            After::Cleared,
+        ),
+        (
+            "configuration row and a rule putting it back",
+            |s, p, v| {
+                run(s, "config.configure", json!({"params": [p]}));
+                run(s, "config.row", serde_json::json!({"name": "R", "values": {p: "16 mm"}}));
+                let effect = json!({"type": "drive_parameter", "parameter": p, "expression": v});
+                let rule = json!({"id": "back", "name": "back", "enabled": true, "condition": {"type": "always"}, "effect": effect});
+                run(s, "config.rule", json!({"rule": rule}));
+                run(s, "config.activate", json!({"row": "R"}))
+            },
+            After::Kept,
+        ),
+        (
+            "undo of a change",
+            |s, p, _| {
+                run(s, "parameters.change", json!({"name": p, "expression": "12 mm"}));
+                run(s, "edit.undo", json!({}))
+            },
+            After::Kept,
+        ),
+        ("design units", |s, _, _| run(s, "document.units", json!({"units": "in"})), After::Kept),
+        (
+            "a study played past its key and back",
+            |s, p, v| {
+                run(s, "motion.study", json!({"name": "Step", "steps": 20, "params": [{"step": 10, "name": p, "value": "20 mm"}]}));
+                run(s, "motion.play", json!({"study": "Step", "step": 20}));
+                let back = run(s, "motion.play", json!({"study": "Step", "step": 0}));
+                assert_eq!(s.doc.param(p).map(|p| p.expr.as_str()), Some(v), "the value before the key is back");
+                back
+            },
+            After::Kept,
+        ),
+        ("a box on it", |s, p, _| run(s, "solid.box", json!({"length": p, "width": 5, "height": 5})), After::Kept),
+    ];
+    let top = || Some(vec!["top".to_owned()]);
+    for (path, run_it, after) in rows {
+        for (p, v) in [("a", "10 mm"), ("b", "4 mm")] {
+            let mut s = written();
+            let reply = run_it(&mut s, p, v);
+            let names = |n: &str| s.doc.written_from.get(n).cloned();
+            let a = if p == "a" { after } else { After::Kept };
+            assert_eq!(names("a"), top().filter(|_| a == After::Kept), "{path} on {p}: `a`, {reply}");
+            assert_eq!((names("b"), names("c"), names("a2"), names("b2")), (None, top(), None, None), "{path} on {p}: {reply}");
+            let cleared = (a == After::Cleared).then(|| json!([{"name": "a", "from": ["top"]}]));
+            assert_eq!(reply.get("cleared_from").cloned(), cleared, "{path} on {p}");
+        }
+    }
+    assert_eq!(
+        setter_sites(),
+        SETTERS_OUTSIDE_COMMANDS.iter().map(|(f, n)| ((*f).to_owned(), *n)).collect::<Vec<_>>(),
+        "a new place that sets a parameter needs a row"
+    );
+}
+
+/// The places outside commands that set a parameter (or a name of a method that can), by file: each is a known path (feature-editor
+/// cancel and history, copies, the window's own commands), or is another method of that name.
+const SETTERS_OUTSIDE_COMMANDS: &[(&str, usize)] = &[
+    ("apps/solidcraft-cli/src/lib.rs", 1),               // `save-stress` on its own fresh design
+    ("crates/engine/src/lib.rs", 3),                     // a rename followed in the model; the one place names go; a copy compared
+    ("crates/exchange/src/design.rs", 1),                // overrides on a copy
+    ("crates/io/src/mutate.rs", 1),                      // a test's design
+    ("crates/ui-egui/src/canvas/pattern_handles.rs", 1), // a pull's own copy of the design, for its preview
+    ("crates/ui-egui/src/dialogs_hole.rs", 2),           // a test's design
+    ("crates/ui-egui/src/dim_view.rs", 1),               // a test's design
+    ("crates/ui-egui/src/forms_prototype/finish.rs", 1), // a test's design
+    ("crates/ui-egui/src/hole_params.rs", 1),            // a copy of the parameters the Hole window reads its fields by
+    ("crates/ui-egui/src/params_dialog.rs", 7),          // tests' designs
+];
+
+/// What the scan finds: each file under `crates/` and `apps/` outside `crates/doc` and the commands (`crates/engine/src/cmd`, settled
+/// where each command ends), with how many calls of `SETTERS` it has (the doc's setters and writes to its lists, split at `|`).
+fn setter_sites() -> Vec<(String, usize)> {
+    const SETTERS: &str = ".set_param(|.change_param(|.change_params_atomic(|.import_params(|.rename_param(|.add_user_param(|.params.iter_mut()|\
+                           .params.push(|design.params = |.params.truncate(|.params.retain(|.params.clear()|\
+                           .written_from.insert(|.written_from = |.written_from.clear()|.written_from.remove(";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    let mut dirs = vec![root.join("crates"), root.join("apps")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            if ["crates/doc", "crates/engine/src/cmd"].iter().any(|d| name.starts_with(d)) || name.ends_with("/tests") || name.contains("target") {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let n = SETTERS.split('|').map(|s| text.matches(s).count()).sum();
+                if n > 0 {
+                    found.push((name, n));
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 thread_local! {
     static PARAM_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

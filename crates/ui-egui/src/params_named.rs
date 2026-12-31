@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const USED: usize = 7;
 pub(super) const MEASURES: usize = 8;
+pub(super) const FROM: usize = 9;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum View {
@@ -174,7 +175,9 @@ pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
     if d.redesign.view == View::Dimensions {
         &[STAR, NAME, MEASURES, EXPRESSION, VALUE, ACTIONS]
     } else if d.redesign.narrow {
-        &[STAR, NAME, EXPRESSION, VALUE, ACTIONS]
+        if d.written { &[STAR, NAME, EXPRESSION, VALUE, FROM, ACTIONS] } else { &[STAR, NAME, EXPRESSION, VALUE, ACTIONS] }
+    } else if d.written {
+        &[STAR, NAME, EXPRESSION, VALUE, FROM, UNIT, COMMENT, USED, ACTIONS]
     } else {
         &[STAR, NAME, EXPRESSION, VALUE, UNIT, COMMENT, USED, ACTIONS]
     }
@@ -191,6 +194,7 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize]) -> Vec<
     }
     all.push(ui_kit::GridColumn::new("used_by", tr!("parameters.redesign.used_by"), 0.5, ui_kit::CellKind::Custom));
     all.push(ui_kit::GridColumn::new("measures", tr!("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
+    all.push(ui_kit::GridColumn::new("from", tr!("ui.written_from.column"), 1.0, ui_kit::CellKind::ReadOnly).flex().min_content_width(name_floor));
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()
 }
 
@@ -799,6 +803,7 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
                 let mut comment = d.comments.get(&r.name).cloned().unwrap_or_else(|| r.comment.clone());
                 let id = ui.make_persistent_id("menu_comment");
                 let response = ui_kit::cell_editor(ui, id, &mut comment, solidcraft_ui_text::tr_label("Comment"), false);
+                crate::scenario::publish_handle(&format!("param:menu_comment:{}", r.name), response.rect.center());
                 if response.changed() {
                     d.comments.insert(r.name.clone(), comment.clone());
                 }
