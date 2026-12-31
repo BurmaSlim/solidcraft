@@ -2257,6 +2257,8 @@ fn open_regular_file(path: &str) -> Result<FileSource> {
     let mut source = Cursor::new(crate::vfs::read(path, max_design()).map_err(invalid)?);
     let size = source.seek(SeekFrom::End(0)).map_err(invalid)?;
     crate::limits::check(crate::limits::Kind::Design, size).map_err(invalid)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::vfs::note_read(path, || crate::design_lock::FileStamp::from_file(&source.0)?.with_file_digest(&mut source.0).sha256_hex());
     source.seek(SeekFrom::Start(0)).map_err(invalid)?;
     Ok(source)
 }

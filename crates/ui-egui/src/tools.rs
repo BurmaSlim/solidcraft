@@ -53,6 +53,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.update_all_levels",
+            reason: "takes its choices as parameters; it picks nothing in the viewport",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "component.design_parameters",
             reason: "only reads a design's parameters, for the Link Parameters dialog",
         })

@@ -2259,6 +2259,10 @@ pub struct Session {
     stop: solidcraft_kernel::Stop,
     /// A copy of a design ([`Session::scratch`]), sharing its token.
     pub(crate) is_copy: bool,
+    /// A copy, also once it opened another design: it must not write designs other than its own.
+    pub(crate) on_copy: bool,
+    /// The window's own run of `assembly.update_all_levels`, on the copy its worker has.
+    pub levels: Option<cmd::WindowRun>,
     /// When a copy was made: every undo step with a larger id was taken since. A copy of an
     /// untouched copy keeps it. The design's own session doesn't use it.
     copied_at: StepId,
@@ -3580,6 +3584,8 @@ impl Session {
         let mut session = Session {
             stop: Default::default(),
             is_copy: false,
+            on_copy: false,
+            levels: None,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),
             stamp_as: None,
@@ -3854,6 +3860,7 @@ impl Session {
         // The design on screen stays journaled for crash reports at once, not from the app's
         // next frame, so commands sent right after `doc.open` or `file.new` are kept.
         let crash_journal = self.crash_journal;
+        let on_copy = self.on_copy;
         let crash_compute = self.crash_compute.take();
         #[cfg(feature = "usage-stats")]
         let count_usage = self.count_usage;
@@ -3866,6 +3873,7 @@ impl Session {
         let old = std::mem::replace(self, fresh);
         self.open_designs = open_designs;
         self.crash_journal = crash_journal;
+        self.on_copy = on_copy;
         self.crash_compute = crash_compute;
         #[cfg(feature = "usage-stats")]
         {
@@ -7509,7 +7517,8 @@ impl Session {
         let replacements = self.replacements;
         let null = Value::Object(Default::default());
         let params = if params.is_null() { &null } else { params };
-        let given = params;
+        let recorded = crash::recorded(spec.id, params);
+        let given = &*recorded;
         // Picks in the world go into their component's frame (once: commands run by commands
         // already have them there).
         let (_nested, outermost) = frames::Nested::enter(spec.id);
@@ -7620,12 +7629,14 @@ impl Session {
         // design (which replaces the session) keeps its own Cancel: the features not yet built
         // are skipped and what is built so far is shown (#10577).
         // A successful Save As Mesh already published the file. Keep its reply if Cancel came
-        // in during that write.
+        // in during that write. So does Update All Levels, which lists the designs it saved.
         let mesh_written = spec.id == "file.save_mesh" && params.get("slicer").is_none_or(Value::is_null) && r.is_ok();
+        let levels_written = spec.id == "assembly.update_all_levels";
+        let keeps_cancel = spec.keeps_own_cancel || levels_written;
         // Export Each Part keeps its reply too, and an error that names the files written before the
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
-        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written && !spec.keeps_own_cancel {
+        let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written && !keeps_cancel {
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -7676,7 +7687,7 @@ impl Session {
         // Cancelled while the links followed, after the check above: no result either, and the
         // design goes back as it was.
         let r = match r {
-            Ok(_) if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !spec.keeps_own_cancel => {
+            Ok(_) if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !keeps_cancel => {
                 Err(EngineError::Cancelled(spec.id.to_string()))
             }
             r => r,
@@ -8489,6 +8500,8 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             is_copy: true,
+            on_copy: true,
+            levels: None,
             copied_at: if self.is_copy && self.undo.is_empty() && self.redo.is_empty() { self.copied_at } else { StepId::next() },
             parameter_edits: self.parameter_edits.clone(),
             stamp_as: None,
@@ -8809,6 +8822,8 @@ impl Session {
             stop: self.stop.clone(),
             weld_beads: Default::default(),
             is_copy: true,
+            on_copy: true,
+            levels: None,
             links_reconciled: self.links_reconciled,
             copied_at: StepId::next(),
             parameter_edits: Default::default(),

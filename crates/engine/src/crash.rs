@@ -926,6 +926,15 @@ impl Drop for Scope {
     }
 }
 
+/// The parameters recorded for a replay: one must not save other designs again.
+pub(crate) fn recorded<'a>(id: &str, params: &'a Value) -> std::borrow::Cow<'a, Value> {
+    let mut params = std::borrow::Cow::Borrowed(params);
+    if id == "assembly.update_all_levels" && params.get("dry_run").is_some() {
+        params.to_mut()["dry_run"] = json!(true);
+    }
+    params
+}
+
 /// A top-level command is about to run: the journal records it (only for the app's own design,
 /// `Session::crash_journal`).
 pub(crate) fn command_begin(s: &Session, id: &str, params: &Value) {
@@ -1107,6 +1116,7 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         return None;
     }
     let id = crate::find_command(id)?.id;
+    let params = &*recorded(id, params);
     let state = STATE.get()?;
     let (path, base) = {
         let j = state.journal.lock().ok()?;

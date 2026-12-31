@@ -1,26 +1,32 @@
 {
   "en": {
     "cmd.assembly_propagate": "Propagate Changes",
+    "cmd.assembly_update_all_levels": "Update All Levels",
     "cmd.inspect_where_used": "Where Used"
   },
   "ar": {
     "cmd.assembly_propagate": "نشر التغييرات",
+    "cmd.assembly_update_all_levels": "تحديث كل المستويات",
     "cmd.inspect_where_used": "مواضع الاستخدام"
   },
   "he": {
     "cmd.assembly_propagate": "הפצת שינויים",
+    "cmd.assembly_update_all_levels": "עדכון כל הרמות",
     "cmd.inspect_where_used": "היכן בשימוש"
   },
   "ja": {
     "cmd.assembly_propagate": "変更を伝播",
+    "cmd.assembly_update_all_levels": "すべての階層を更新",
     "cmd.inspect_where_used": "使用先"
   },
   "vi": {
     "cmd.assembly_propagate": "Lan truyền thay đổi",
+    "cmd.assembly_update_all_levels": "Cập nhật mọi cấp",
     "cmd.inspect_where_used": "Nơi sử dụng"
   },
   "zh": {
     "cmd.assembly_propagate": "传播更改",
+    "cmd.assembly_update_all_levels": "更新所有层级",
     "cmd.inspect_where_used": "使用位置"
   }
 }

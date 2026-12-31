@@ -35,12 +35,12 @@ const PROPAGATE_CONTRACT: TypedContract<PropagateParams> = TypedContract::new();
 const FILES_PER_FOLDER: usize = 100_000;
 
 /// The most links of one design that are followed.
-const MAX_LINKS: usize = 10_000;
+pub(super) const MAX_LINKS: usize = 10_000;
 
 /// The most links followed in the whole scan, all designs together. Every link not seen before
 /// costs a filesystem lookup, so this bounds that cost whatever the folder holds (10000 designs
 /// of 10000 links each would be 10^8 lookups).
-const MAX_TOTAL_LINKS: usize = 100_000;
+pub(super) const MAX_TOTAL_LINKS: usize = 100_000;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("inspect.where_used", "Where Used", crate::checked!("inspect.where_used", where_used_command))
@@ -116,7 +116,7 @@ impl Scan {
     }
 }
 
-fn show(path: &Path) -> String {
+pub(super) fn show(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -387,7 +387,7 @@ fn where_used_command(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The names in a list of text of the reply `r` of `component.update_links`.
-fn names(r: &Value, key: &str) -> Vec<String> {
+pub(super) fn names(r: &Value, key: &str) -> Vec<String> {
     r.get(key).and_then(Value::as_array).map(|list| list.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
@@ -404,7 +404,7 @@ fn skipped(step: &mut PropagateStep, error: &str) {
 /// Why a real run would not touch the design at `file`, when it would not: it is the design open
 /// in `session`, or another tab or app holds a fresh lock on it (this app's own locks count: the
 /// lock file does not say which tab).
-fn refusal(session: &Session, file: &str) -> Option<&'static str> {
+pub(super) fn refusal(session: &Session, file: &str) -> Option<&'static str> {
     if own_file(session).is_some_and(|own| same_file(Path::new(own), Path::new(file))) {
         return Some("this is the design open in the session: update its links there (component.update_links)");
     }
@@ -429,7 +429,7 @@ fn newly_failing(before: &BTreeSet<u64>, after: &BTreeSet<u64>) -> Vec<u64> {
 /// A session of its own for a design to update, with the caller's preferences and plugin
 /// settings as `Session::replace_design` keeps them across designs, and nothing of the caller's
 /// design or of a plugin run in progress.
-fn work_session(session: &Session) -> Session {
+pub(super) fn work_session(session: &Session) -> Session {
     let mut work = Session::default();
     work.set_validation(session.validation());
     work.set_single_surface_analysis(session.single_surface_analysis);
@@ -455,10 +455,11 @@ fn work_session(session: &Session) -> Session {
 /// Open the design at `file` in a session of its own, update its links, and save it when they
 /// changed it. `session` is only read (its validation and plugin settings) and never changed.
 /// A design that cannot be updated whole (a link it could not read, or features that fail after
-/// the update) is not saved and is `failed`. Without `write` (a dry run) everything is done in the
-/// session of its own and nothing is saved: the step carries what a real run would find, and its
-/// status is `planned` unless it would fail or be skipped.
-fn update_parent(session: &Session, file: &str, step: &mut PropagateStep, write: bool) {
+/// the update) is not saved and is `failed`. `save` saves the updated design in that session. Without
+/// it (a dry run) everything is done there and nothing is saved: the step carries what a real run
+/// would find, and its status is `planned` unless it would fail or be skipped.
+pub(super) fn update_parent(session: &Session, file: &str, step: &mut PropagateStep, save: Option<&mut dyn FnMut(&mut Session) -> Result<Value>>) {
+    let write = save.is_some();
     if let Some(why) = refusal(session, file) {
         skipped(step, why);
         return;
@@ -522,8 +523,8 @@ fn update_parent(session: &Session, file: &str, step: &mut PropagateStep, write:
     }
     work.pin_body_names();
     if !step.updated.is_empty() || work.is_dirty() {
-        if write {
-            match work.execute("file.save", &json!({})) {
+        if let Some(save) = save {
+            match save(&mut work) {
                 Ok(saved) => step.warnings.extend(names(&saved, "warnings")),
                 Err(e) => {
                     failed(step, format!("its links were updated but it could not be saved: {e}"));
@@ -564,20 +565,8 @@ fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
     let found = find(s, path, root, max_depth, cmd)?;
     let depths: HashMap<&str, u32> = found.parents.iter().map(|parent| (parent.path.as_str(), parent.depth)).collect();
     let mut warnings = found.warnings.clone();
-    let mut steps: Vec<PropagateStep> = found
-        .order
-        .iter()
-        .map(|file| PropagateStep {
-            path: file.clone(),
-            depth: depths.get(file.as_str()).copied().unwrap_or(0),
-            status: "planned".into(),
-            updated: Vec::new(),
-            unchanged: Vec::new(),
-            warnings: Vec::new(),
-            saved: false,
-            error: None,
-        })
-        .collect();
+    let mut steps: Vec<PropagateStep> =
+        found.order.iter().map(|file| PropagateStep::new(file.clone(), depths.get(file.as_str()).copied().unwrap_or(0))).collect();
     // A dry run goes through the same steps in sessions of their own and saves nothing, so what it
     // shows is what a real run finds (each design read as it is on disk).
     let uses_of: HashMap<&str, &[String]> = found.parents.iter().map(|parent| (parent.path.as_str(), parent.uses.as_slice())).collect();
@@ -607,7 +596,8 @@ fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
             held_back.push(step.path.clone());
         } else {
             let file = step.path.clone();
-            update_parent(s, &file, step, !dry_run);
+            let mut save = |work: &mut Session| work.execute("file.save", &json!({}));
+            update_parent(s, &file, step, if dry_run { None } else { Some(&mut save) });
         }
         if step.status == "failed" || step.status == "skipped" {
             unsound.insert(step.path.clone());
@@ -659,4 +649,4 @@ fn propagate_command(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "where_used_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests;
+pub(super) mod tests;

@@ -61,6 +61,7 @@ assembly.intended_contact.list    saved intended contacts: no geometry, tested i
 assembly.intended_contact.remove  saved intended contacts: no geometry, tested in crates/engine/src/cmd/interference_tests.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/tests/unit/cmd/assembly_stability_tests.rs
+assembly.update_all_levels        updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/update_all_levels_tests.rs
 bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
 bend_note.list                    bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
 bend_note.place                   bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs

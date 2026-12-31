@@ -420,7 +420,7 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     let area = id.split('.').next().unwrap_or_default();
     // A command that writes files never runs ahead: the copy would write them.
     AHEAD_AREAS.contains(&area)
-        && !["export", "import", "save", "library", "write_link_values"].iter().any(|w| id.contains(w))
+        && !["export", "import", "save", "library", "write_link_values", "update_all_levels"].iter().any(|w| id.contains(w))
         && (!names_a_file(params) || only_reads_a_design(id, params))
 }
 

@@ -3318,7 +3318,8 @@ pub fn runs_plugin_importer(s: &Session, command: &str, params: &Value) -> bool 
         let Some(path) = params.get("path").and_then(Value::as_str) else { return false };
         return !matches!(super::component_link::insert_importer(s, params, path), Ok(None));
     }
-    if command.eq_ignore_ascii_case("component.update_links") {
+    let levels = command.eq_ignore_ascii_case("assembly.update_all_levels") && params.get("dry_run") == Some(&json!(false));
+    if levels || command.eq_ignore_ascii_case("component.update_links") {
         // Update Links reads again with the importer a link recorded, so it runs that plugin.
         return s.doc.links.values().any(|link| link.importer.as_ref().is_some_and(|i| !i.is_kicad()));
     }
@@ -3472,6 +3473,10 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
     let preview = s.open_preview.take();
     let file = solidcraft_io::read_design_file_to_open(path, preview, verify, show);
     let (mut file, unread) = file.map_err(|e| unreadable_design(path, &e))?;
+    if let Some(disk) = &file.disk {
+        // Hashed once the design was read: a file written over meanwhile has another digest.
+        solidcraft_io::vfs::note_read(path, || disk.sha256_hex());
+    }
     if let Some(stem) = default_name_for(&file.doc.name, path) {
         file.doc.name = stem;
     }

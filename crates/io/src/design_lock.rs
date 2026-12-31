@@ -47,6 +47,11 @@ impl FileStamp {
         Self::from_metadata(&file.metadata().ok()?)
     }
 
+    /// The SHA-256 of the stamped contents, in hex, when it is known.
+    pub fn sha256_hex(&self) -> Option<String> {
+        self.sha256.map(|digest| digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
     pub(crate) fn with_bytes(self, bytes: &[u8]) -> Self {
         Self { len: bytes.len() as u64, sha256: Some(solidcraft_format::container::sha256(bytes)), ..self }
     }

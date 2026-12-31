@@ -64,7 +64,7 @@ pub(super) fn component_key<'de, D: Deserializer<'de>>(d: D, key: &str) -> Resul
     }
 }
 
-fn component<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ComponentRef>, D::Error> {
+pub(super) fn component<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ComponentRef>, D::Error> {
     component_key(d, "component")
 }
 
@@ -561,7 +561,7 @@ pub struct UpdateLinksResult {
 }
 
 /// A linked design `component.update_links` could not read: its component keeps its bodies.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct LinkFailure {
     /// The component, by id.
     pub component: u64,

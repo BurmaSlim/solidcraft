@@ -134,10 +134,21 @@ const FILE_KEYS: &[&str] = &["file", "files", "dir", "folder", "out", "output", 
 /// of the dry run, so an answer given for a dry run never covers a run that saves designs.
 const PROPAGATE_WRITE_KEY: &str = "assembly.propagate (real run)";
 
-/// Whether `assembly.propagate` with `params` saves designs: anything but a dry run (which is
-/// the default). A `dry_run` of another type is not a dry run either (the engine refuses it).
+/// Whether `assembly.propagate` or `assembly.update_all_levels` with `params` saves designs:
+/// anything but a dry run (which is the default). A `dry_run` of another type is not a dry run
+/// either (the engine refuses it).
 fn propagate_writes(params: &Value) -> bool {
     !matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)))
+}
+
+/// The steps a batch may undo without asking, after its step `id`. Update All Levels may leave no
+/// undo step, so it earns none: an Undo after it could take back the user's own.
+fn undo_after(undo_left: usize, id: &str, change: bool) -> usize {
+    match resolve(id) {
+        Some("edit.undo") => undo_left.saturating_sub(1),
+        Some("assembly.update_all_levels") => undo_left,
+        _ => undo_left + usize::from(change),
+    }
 }
 
 /// What "Always allow" remembers for `document.close` that throws away unsaved changes: not the
@@ -152,12 +163,11 @@ fn close_discards(params: &Value) -> bool {
 
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
-    if id == "assembly.propagate" && propagate_writes(params) {
-        PROPAGATE_WRITE_KEY.into()
-    } else if id == "document.close" && close_discards(params) {
-        CLOSE_DISCARD_KEY.into()
-    } else {
-        id.into()
+    match id {
+        "assembly.propagate" if propagate_writes(params) => PROPAGATE_WRITE_KEY.into(),
+        "assembly.update_all_levels" if propagate_writes(params) => format!("{id} (real run)"),
+        "document.close" if close_discards(params) => CLOSE_DISCARD_KEY.into(),
+        _ => id.into(),
     }
 }
 
@@ -491,6 +501,9 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     if id == "document.close" && close_discards(params) {
         return Verdict::Ask(format!("{id}: close the design and throw away its unsaved changes"));
     }
+    if id == "assembly.update_all_levels" && !propagate_writes(params) {
+        return Verdict::Run { change: false };
+    }
     // And so does putting another design in its tab. The question still names a file it is given.
     if unsaved && replaces_design(id) {
         let what = names_a_file(id, params).map_or_else(|| id.to_string(), |file| format!("{id}: {file}"));
@@ -554,6 +567,9 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
     }
+    if id == "assembly.update_all_levels" {
+        return Verdict::Ask(format!("{id}: update and save the designs below this one that link other designs"));
+    }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
@@ -604,11 +620,7 @@ pub fn request_on(method: &str, params: &Value, undo_left: usize, reach: Reach, 
                     Verdict::Ask(a) => asks.push(a),
                     Verdict::Run { change: c } => {
                         change |= c;
-                        if resolve(id) == Some("edit.undo") {
-                            undo_left = undo_left.saturating_sub(1);
-                        } else if c {
-                            undo_left += 1;
-                        }
+                        undo_left = undo_after(undo_left, id, c);
                     }
                 }
             }
@@ -707,13 +719,7 @@ pub fn asking_keys_on(method: &str, params: &Value, undo_left: usize, reach: Rea
                     keys.push(key);
                 }
             }
-            Verdict::Run { change } => {
-                if resolve(id) == Some("edit.undo") {
-                    undo_left = undo_left.saturating_sub(1);
-                } else if change {
-                    undo_left += 1;
-                }
-            }
+            Verdict::Run { change } => undo_left = undo_after(undo_left, id, change),
             Verdict::Refuse(_) | Verdict::Unknown(_) => {}
         }
     }
@@ -1811,6 +1817,15 @@ mod tests {
             panic!("a real propagation asks")
         };
         assert!(question.contains("part.sc") && question.contains("designs"), "{question}");
+        // Update All Levels too, which names no file; its dry run only reads.
+        let (id, write) = ("assembly.update_all_levels", json!({"dry_run": false}));
+        assert!(matches!(exec(id, write.clone()), Verdict::Ask(a) if a.contains("save")));
+        assert!(exec(id, json!({})) == Verdict::Run { change: false } && approval_key(id, &write) != approval_key(id, &json!({})));
+        for (reach, first) in [(Reach::AppOnly, json!({})), (Reach::OwnFiles, json!({})), (Reach::OwnFiles, write)] {
+            let undone = json!({"commands": [{"command": id, "params": first}, {"command": "edit.undo"}]});
+            assert!(matches!(request_as("engine.batch", &undone, 0, reach), Verdict::Ask(_)));
+            assert!(!asking_keys_as("engine.batch", &undone, 0, reach).is_empty());
+        }
     }
 
     /// `root` and `.sc` name files: a dry run (explicit or by default) and the link commands ask

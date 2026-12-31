@@ -97,6 +97,9 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
+    if id == "assembly.update_all_levels" {
+        return if matches!(params.get("dry_run"), None | Some(Value::Null | Value::Bool(true))) { Effect::ReadsOnly } else { Effect::WritesFile };
+    }
     if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (OUTPUT_PATH_COMMANDS.contains(&id) && given("output_path")) {
         Effect::WritesFile
     } else if command_reads_only(id) || exports {

@@ -51,6 +51,21 @@ pub fn set_font_file_check(check: fn(&Path) -> std::result::Result<(), String>) 
     let _ = FILE_CHECK.set(check);
 }
 
+/// Told the bytes of each font file used, read now or kept from before. `None`: there is no such
+/// file, the check refuses it, or there is no font of that name (in the style asked for).
+static FILE_USED: OnceLock<fn(&Path, Option<&[u8]>)> = OnceLock::new();
+
+/// Set what is told of the font files used.
+pub fn set_font_file_used(used: fn(&Path, Option<&[u8]>)) {
+    let _ = FILE_USED.set(used);
+}
+
+fn note_used(path: &Path, bytes: Option<&[u8]>) {
+    if let Some(used) = FILE_USED.get() {
+        used(path, bytes);
+    }
+}
+
 /// Reads a font file (at most the byte cap it is given) where the disk is not where files are:
 /// the browser keeps them in memory, in a layer above this crate (#35442). Unset, font files are
 /// read from disk. The first reader set stays.
@@ -122,7 +137,7 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
         let path = expand(name);
         // Before the cache too: a file read once for the user is not the agent's to read.
         if let Some(check) = FILE_CHECK.get() {
-            check(&path).map_err(|e| SketchError::Invalid(format!("font file `{name}`: {e}")))?;
+            check(&path).inspect_err(|_| note_used(&path, None)).map_err(|e| SketchError::Invalid(format!("font file `{name}`: {e}")))?;
         }
         let bytes = read_font(&path).map_err(|e| SketchError::Invalid(format!("font file `{name}`: {e}")))?;
         let index = 0;
@@ -130,8 +145,13 @@ pub fn font_data(name: Option<&str>) -> Result<FontData> {
             .map_err(|e| SketchError::Invalid(format!("font file `{name}` is not a TrueType/OpenType font: {e}")))?;
         return Ok(FontData { bytes: FontBytes::File(path, bytes), index, weight: None, heavier: false });
     }
-    find_family_in(&font_dirs(), name)?
-        .ok_or_else(|| SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path")))
+    find_family_in(&font_dirs(), name)?.ok_or_else(|| unknown_font(name))
+}
+
+/// No installed font is called `name`.
+fn unknown_font(name: &str) -> SketchError {
+    note_used(Path::new(name), None);
+    SketchError::Invalid(format!("unknown font `{name}`: not an installed font family, and not a .ttf/.otf file path"))
 }
 
 /// The file a font name means (`~` and `%VAR%` expanded), or `None` for a family name.
@@ -153,18 +173,18 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     // An explicit request for the built-in family's bold style can use the
     // installed family. Keep unstyled and unnamed text on the embedded font, so
     // a design builds the same on every machine.
-    if bold
-        && !trimmed.is_empty()
-        && normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY)
-        && let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), DEFAULT_FONT_FAMILY, bold, italic)?
-    {
-        if face_bold {
-            return Ok((data, italic && !face_italic));
+    if bold && !trimmed.is_empty() && normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) {
+        if let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), DEFAULT_FONT_FAMILY, bold, italic)? {
+            if face_bold {
+                return Ok((data, italic && !face_italic));
+            }
+            if let Some(weight) = variable_bold(&data) {
+                data.weight = Some(weight);
+                return Ok((data, italic && !face_italic));
+            }
         }
-        if let Some(weight) = variable_bold(&data) {
-            data.weight = Some(weight);
-            return Ok((data, italic && !face_italic));
-        }
+        // Whoever may read the installed one sets the text in it.
+        note_used(Path::new(DEFAULT_FONT_FAMILY), None);
     }
     let installed = !(trimmed.is_empty() || normalize(trimmed) == normalize(DEFAULT_FONT_FAMILY) || is_path(trimmed));
     if !installed || !(bold || italic) {
@@ -181,7 +201,7 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
         return Err(SketchError::Invalid("the font name is too long".into()));
     }
     let Some((mut data, face_bold, face_italic)) = find_style_in(&dirs(), trimmed, bold, italic)? else {
-        return Err(SketchError::Invalid(format!("unknown font `{trimmed}`: not an installed font family, and not a .ttf/.otf file path")));
+        return Err(unknown_font(trimmed));
     };
     if bold && !face_bold {
         data.embolden();
@@ -1349,13 +1369,19 @@ fn read_from_disk(path: &Path) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| e.to_string())
 }
 
-/// A font file's bytes, from the cache when it was read before and has not changed since.
 fn read_font(path: &Path) -> std::result::Result<Arc<Vec<u8>>, String> {
     read_font_stamped(path, None)
 }
 
 /// [`read_font`] for a file whose stamp the caller took a moment ago.
 fn read_font_stamped(path: &Path, known: Option<FileStamp>) -> std::result::Result<Arc<Vec<u8>>, String> {
+    let bytes = kept_font(path, known);
+    note_used(path, bytes.as_ref().ok().map(|bytes| bytes.as_slice()));
+    bytes
+}
+
+/// A font file's bytes, from the cache when it was read before and has not changed since.
+fn kept_font(path: &Path, known: Option<FileStamp>) -> std::result::Result<Arc<Vec<u8>>, String> {
     check_font_file(path)?;
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileStamp, Arc<Vec<u8>>)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

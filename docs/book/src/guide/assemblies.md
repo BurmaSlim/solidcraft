@@ -886,6 +886,12 @@ folder levels, 10000 links a design and 100000 links in all, inside the folders 
 folders whose name starts with a dot, and reads only the component links of `.sc` designs: a
 drawing's sources, plain `.json` designs and drawings are not scanned.
 
+`assembly.update_all_levels` (`component?`, and `dry_run?`, true by default) goes the other way, down
+from the open design: each design below it that links other designs, and whose links changed, is
+updated and saved, deepest first; then the open design updates its own links, in one undo step that
+leaves the saved files as they are. `steps` gives each design's `status` and why: one open elsewhere,
+in a loop of links, or changed during the run is left out, and those above it are held back.
+
 A linked design that has components of its own can come in as a **linked subassembly**. As
 shipped, **Insert Design** puts all its bodies into the one linked component. Tick **Keep its
 components** in Insert Design's options to link it as a subassembly, or choose **Keep Its

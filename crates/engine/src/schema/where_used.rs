@@ -154,6 +154,13 @@ pub struct PropagateStep {
     pub error: Option<String>,
 }
 
+impl PropagateStep {
+    pub(crate) fn new(path: String, depth: u32) -> Self {
+        let (updated, unchanged, warnings) = Default::default();
+        PropagateStep { path, depth, status: "planned".into(), updated, unchanged, warnings, saved: false, error: None }
+    }
+}
+
 /// What `assembly.propagate` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PropagateResult {

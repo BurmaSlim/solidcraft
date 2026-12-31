@@ -396,6 +396,13 @@ mod imp {
 
 pub use imp::*;
 
+/// [`imp::read`], noted while this thread is [`recording`].
+pub fn read(path: &str, max: usize) -> Result<Vec<u8>> {
+    let bytes = imp::read(path, max);
+    note_read(path, || bytes.as_ref().ok().map(|bytes| solidcraft_doc::DesignLink::file_digest(bytes)));
+    bytes
+}
+
 /// A file in a folder listing, with what tells whether it changed: its length and its
 /// modification time (`None` where none is kept: browser storage, some drives).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1647,6 +1654,7 @@ fn installed_font_dirs() -> Vec<std::path::PathBuf> {
 /// browser, font files are read from the files kept here, such as one from the file picker.
 pub fn install_checks() {
     solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), installed_font_dirs()).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_used(|p, bytes| note_read(&p.to_string_lossy(), || bytes.map(solidcraft_doc::DesignLink::file_digest)));
     #[cfg(target_arch = "wasm32")]
     solidcraft_doc::sketch::set_font_file_reader(read_font_file);
     solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
@@ -1660,13 +1668,16 @@ fn read_font_file(path: &std::path::Path, max: u64) -> std::result::Result<Vec<u
     read(&path.to_string_lossy(), usize::try_from(max).unwrap_or(usize::MAX)).map_err(|e| e.to_string())
 }
 
-/// This thread's scope, servers allowed for its action and count of refused paths, for a worker
-/// thread an evaluation starts.
+/// This thread's scope, servers allowed for its action, count of refused paths and the record of
+/// the files it reads, for a worker thread an evaluation starts.
 fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
     let scope = current_scope();
     let hosts = current_allowed_hosts();
     let refusals = refusal_count();
-    Arc::new(move |f: &mut dyn FnMut()| counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
+    let reads = READS.with(|r| r.borrow().clone());
+    Arc::new(move |f: &mut dyn FnMut()| {
+        noting_into(reads.clone(), || counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
+    })
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -1918,26 +1929,104 @@ pub fn current_scope() -> Option<PathScope> {
     SCOPE.with(|s| s.borrow().clone())
 }
 
+/// Files read, each by its path as given, with the SHA-256 of its bytes (`None`: not read).
+pub type Reads = std::collections::BTreeSet<(String, Option<String>)>;
+
+/// What is noted while [`recording`], and how many bytes more may be (`None`: there was more).
+type Recorder = std::sync::Arc<std::sync::Mutex<(Reads, Option<usize>)>>;
+
+thread_local! {
+    static READS: std::cell::RefCell<Option<Recorder>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The SHA-256 of the file at `path` as it is now, for one that was read before. `None`: it is gone,
+/// is no regular file, is larger than any file read, or is being written.
+pub fn digest(path: &str) -> Option<String> {
+    use crate::limits::Kind;
+    let max = Kind::PointCloud.limit().max(Kind::Design.limit());
+    if cfg!(target_arch = "wasm32") {
+        return imp::read(path, max as usize).ok().map(|bytes| solidcraft_doc::DesignLink::file_digest(&bytes));
+    }
+    let stamp = crate::design_lock::stamp(path).filter(|stamp| stamp.len <= max)?;
+    stamp.with_file_digest(&mut std::fs::File::open(path).ok()?).sha256_hex()
+}
+
+/// `f`, with every file it reads noted, here and on the workers it starts ([`recorded`]), in no
+/// more than about `limit` bytes.
+pub fn recording<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    let reads = std::sync::Arc::new(std::sync::Mutex::new((Reads::new(), Some(limit))));
+    ThreadContext { reads: Some(reads), ..ThreadContext::current() }.run(f)
+}
+
+/// What was read so far while [`recording`]; `None`: more than its limit holds.
+pub fn recorded() -> Option<Reads> {
+    let Some(reads) = READS.with(|r| r.borrow().clone()) else { return Some(Reads::new()) };
+    let reads = reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    reads.1.map(|_| reads.0.clone())
+}
+
+/// Note that the file at `path` was read. Code that reads one without [`read`] calls it.
+pub fn note_read(path: &str, sha256: impl FnOnce() -> Option<String>) {
+    let Some(reads) = READS.with(|r| r.borrow().clone()) else { return };
+    let lock = || reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if lock().1.is_none() {
+        return;
+    }
+    let sha256 = sha256();
+    let (noted, left) = &mut *lock();
+    let after = left.and_then(|left| left.checked_sub(path.len().saturating_add(128)));
+    if after.is_some() {
+        if noted.insert((path.to_string(), sha256)) {
+            *left = after;
+        }
+    } else if !noted.iter().any(|(known, digest)| known == path && *digest == sha256) {
+        // Compared, not looked up: that takes a copy of the path, which can be of any length.
+        (*noted, *left) = (Reads::new(), None);
+    }
+}
+
+/// Run `f` with this thread noting the files it reads into `reads`, then put back what it noted into
+/// before.
+fn noting_into<T>(reads: Option<Recorder>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Recorder>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            READS.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(READS.with(|r| r.replace(reads)));
+    f()
+}
+
 /// Thread-local file access rules (`PathScope` and one-action allowed network hosts) captured
-/// from a calling thread so helper threads running parallel reads enforce the exact same rules.
+/// from a calling thread so helper threads running parallel reads enforce the exact same rules,
+/// and note what they read with the caller's.
 #[derive(Clone, Default)]
 pub struct ThreadContext {
     scope: Option<PathScope>,
     once_hosts: Vec<String>,
     /// The calling thread's count of refused paths ([`refused_paths`]).
     refusals: Arc<AtomicUsize>,
+    reads: Option<Recorder>,
 }
 
 impl ThreadContext {
     /// Capture this thread's active scope and one-action allowed network hosts.
     pub fn current() -> Self {
-        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()), refusals: refusal_count() }
+        Self {
+            scope: current_scope(),
+            once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()),
+            refusals: refusal_count(),
+            reads: READS.with(|r| r.borrow().clone()),
+        }
     }
 
     /// Run `f` under this captured context on the current thread.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        counting_into(&self.refusals, || {
-            scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+        noting_into(self.reads.clone(), || {
+            counting_into(&self.refusals, || {
+                scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+            })
         })
     }
 }
@@ -3478,6 +3567,79 @@ mod tests {
         assert_eq!(read_design_path(&p, None, 16).unwrap(), b"x");
         assert_eq!(design_path_is_file(&p, None), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every read is noted, on a worker too: one that failed, a font kept from before, and a font
+    /// file the caller may not read, as one not read.
+    #[test]
+    fn what_is_read_is_recorded_on_every_thread() {
+        use super::{ThreadContext, install_checks, read, recorded, recording};
+        install_checks();
+        let font = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf");
+        let bytes = read(font, 1 << 24).unwrap();
+        let digest = Some(solidcraft_doc::DesignLink::file_digest(&bytes));
+        let text = |_: u8| solidcraft_doc::sketch::font_data(Some(font)).is_ok();
+        assert!(text(0) && recorded().unwrap().is_empty());
+        let worker = || {
+            let caller = ThreadContext::current();
+            std::thread::spawn(move || caller.run(|| read("no such file", 1).is_err())).join().unwrap()
+        };
+        let saved = |font| solidcraft_doc::sketch::font_data_saved(Some(font), false, false).is_ok_and(|(_, note)| note.is_some());
+        let reads = recording(1 << 20, || (text(1) && worker() && saved("No Such Family")).then(recorded)).unwrap().unwrap();
+        assert_eq!(super::digest(font), digest);
+        assert_eq!(reads, [(font.to_string(), digest), ("no such file".to_string(), None), ("No Such Family".to_string(), None)].into());
+        let elsewhere = Some(super::PathScope::new([super::temp_dir()]));
+        assert!(super::scoped(elsewhere.clone(), || recording(1 << 20, || saved(font) && recorded() == Some([(font.to_string(), None)].into()))));
+        // Bold text in the built-in font's family is in the installed one where this computer has it, and that file is
+        // what was read. Where it has none, the built-in font is drawn heavier and the family is noted as not there.
+        let bold = || solidcraft_doc::sketch::font_data_saved(Some("Liberation Sans"), true, false).ok().filter(|(_, note)| note.is_none());
+        let (heavier, reads) = super::scoped(elsewhere, || recording(1 << 20, || (bold().map(|((face, _), _)| face.heavier), recorded().unwrap())));
+        let family = ("Liberation Sans".to_string(), None);
+        assert!(heavier.is_some(), "no face, or one with a note");
+        if heavier == Some(true) {
+            assert!(reads.contains(&family), "{reads:?}");
+        } else {
+            assert!(!reads.contains(&family) && reads.iter().any(|(_, sha256)| sha256.is_some()), "{reads:?}");
+        }
+        // Past the limit nothing is kept, whichever thread read it; one file again takes no more.
+        let once = "no such file".len() + 128;
+        for (limit, kept) in [(once, true), (once - 1, false)] {
+            assert_eq!(recording(limit, || (worker() && worker()).then(recorded)).unwrap().is_some(), kept);
+        }
+        assert!(recording(once, || (worker() && read("another", 1).is_err()).then(recorded)).unwrap().is_none());
+        // Workers that note at the same time, more together than there is room for.
+        let all = || {
+            let (caller, start) = (&ThreadContext::current(), &std::sync::Barrier::new(4));
+            let note = |n: usize| {
+                start.wait();
+                (0..100).for_each(|m| super::note_read(&format!("{n}-{m}"), || None));
+            };
+            std::thread::scope(|s| (0..4).for_each(|n| drop(s.spawn(move || caller.run(|| note(n))))));
+            recorded().map(|reads| reads.len())
+        };
+        assert_eq!((recording(400 * 132, all), recording(300 * 132, all)), (Some(400), None));
+    }
+
+    /// A path there is no room for is dropped without a copy of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_path_past_the_limit_is_not_copied() {
+        let memory = |field: &str| {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|line| line.strip_prefix(field)).unwrap();
+            line.trim_end_matches("kB").trim().parse::<usize>().unwrap() >> 10
+        };
+        let path = "x".repeat(256 << 20);
+        // The peak starts again from what is held now.
+        std::fs::write("/proc/self/clear_refs", "5").unwrap();
+        let before = memory("VmRSS:");
+        let noted = || {
+            super::note_read(&path, || None);
+            super::recorded()
+        };
+        assert!(super::recording(1 << 10, noted).is_none());
+        let peak = memory("VmHWM:");
+        assert!(peak < before + 128, "{before} MB, then {peak} MB at most");
     }
 
     /// A server is reached once allowed: for one action ([`allowing_hosts`], "Allow once"), by

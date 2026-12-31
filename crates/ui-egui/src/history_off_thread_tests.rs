@@ -1373,6 +1373,31 @@ fn an_agent_export_runs_on_a_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// It saves other designs, so it runs once, here: not on a copy beside the window first.
+#[test]
+fn an_agents_update_of_all_levels_runs_on_the_design_itself() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    let (drawer, housing) = (h.dir.join("drawer.sc"), h.dir.join("housing.sc"));
+    let save = |path: &std::path::Path, id: &str, p: serde_json::Value| {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute(id, &p).and_then(|_| s.execute("file.save", &json!({"path": path}))).unwrap();
+    };
+    save(&drawer, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+    save(&housing, "component.insert_design", json!({"path": drawer}));
+    h.app.run("component.insert_design", json!({"path": housing})).unwrap();
+    h.app.run("file.save", json!({"path": h.dir.join("range_box.sc")})).unwrap();
+    let write = json!({"command": "assembly.update_all_levels", "params": {"dry_run": false}});
+    for (height, method, call) in [(45, "engine.execute", write.clone()), (50, "engine.batch", json!({"commands": [write]}))] {
+        save(&drawer, "solid.box", json!({"length": 10, "width": 20, "height": height}));
+        let before = std::fs::read(&housing).unwrap();
+        let r = h.call(method, call);
+        assert!(r["ok"] == true && std::fs::read(&housing).unwrap() != before, "{r}");
+        h.step(&json!({"expect": {"volume": 200 * height}})).unwrap();
+    }
+}
+
 #[test]
 fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     let mut h = Harness::new();

@@ -400,6 +400,7 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
     "assembly.propagate",
+    "assembly.update_all_levels",
     "canvas.insert",
     "component.insert_design",
     "component.links",

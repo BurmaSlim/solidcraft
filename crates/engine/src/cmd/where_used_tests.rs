@@ -9,7 +9,7 @@ use solidcraft_derive::json;
 use super::{Design, analyse};
 use crate::Session;
 
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
+pub(in crate::cmd) fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
@@ -37,11 +37,11 @@ fn assembly(path: &Path, children: &[&Path]) {
     run(&mut s, "file.save", json!({"path": path}));
 }
 
-fn volume(s: &mut Session) -> f64 {
+pub(in crate::cmd) fn volume(s: &mut Session) -> f64 {
     run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN)
 }
 
-fn open(path: &Path) -> Session {
+pub(in crate::cmd) fn open(path: &Path) -> Session {
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     s

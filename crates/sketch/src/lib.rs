@@ -151,6 +151,7 @@ pub use fonts::installed_family_faces;
 pub use fonts::preview_font_bytes;
 pub use fonts::set_font_file_check;
 pub use fonts::set_font_file_reader;
+pub use fonts::set_font_file_used;
 pub use freeform_offset::FreeformOffset;
 pub use freeform_offset::FreeformOffsetOutput;
 pub use freeform_offset::OFFSET_TOLERANCE;

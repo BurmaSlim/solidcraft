@@ -348,6 +348,7 @@ pub use sketch_modify::extend_preview;
 pub use sketch_modify::offset_leaves_out;
 pub use sketch_modify::trim_hover;
 pub use sketch_modify::trim_piece;
+pub use update_all_levels::WindowRun;
 pub use view_dxf::sketch::exportable as view_dxf_exportable;
 #[doc(hidden)]
 pub use view_navigation::camera_form;
@@ -594,6 +595,7 @@ mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
 mod undercuts;
+mod update_all_levels;
 mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
@@ -1150,6 +1152,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(update_all_levels::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());

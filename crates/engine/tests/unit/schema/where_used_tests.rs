@@ -6,12 +6,14 @@ use solidcraft_derive::json;
 use super::{PropagateParams, PropagateResult, WhereUsedParams, WhereUsedResult};
 use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
+use crate::schema::update_all_levels::{UpdateAllLevelsParams, UpdateAllLevelsResult};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<WhereUsedParams>(), &["max_depth", "path", "root"]);
     assert_keys(input_schema_for::<PropagateParams>(), &["dry_run", "max_depth", "path", "root"]);
+    assert_keys(input_schema_for::<UpdateAllLevelsParams>(), &["component", "dry_run"]);
 }
 
 /// The contracts say what the handlers need: a design and a folder, a depth from 1 to 256, and
@@ -113,6 +115,14 @@ fn replies_match_the_output_schema() {
     assert_eq!(done["steps"][0]["status"], "updated", "{done}");
     assert_eq!(done["saved"], 2, "{done}");
     matches(output_schema_for::<PropagateResult>(), "assembly.propagate", &done);
+
+    save_box(&child, 50.0);
+    run(&mut s, "doc.open", json!({"path": master}));
+    for (dry_run, status) in [(true, "planned"), (false, "saved")] {
+        let levels = run(&mut s, "assembly.update_all_levels", json!({"dry_run": dry_run}));
+        assert_eq!(levels["steps"][0]["status"], status, "{levels}");
+        matches(output_schema_for::<UpdateAllLevelsResult>(), "assembly.update_all_levels", &levels);
+    }
 
     // A misspelt key still runs in Warn, and says so, with a reply that matches.
     let warned = run(&mut s, "inspect.where_used", json!({"path": child, "root": root, "depth": 2}));

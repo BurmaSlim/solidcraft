@@ -1223,13 +1223,13 @@ pub(super) fn read_left_out_bodies_with_repairs(
             let parent_tid = std::thread::current().id();
             let allowed_hosts = solidcraft_io::vfs::current_allowed_hosts();
             // Workers start unconfined: carry the caller's file scope so linked reads stay inside it.
-            let scope = solidcraft_io::vfs::current_scope();
+            let caller = solidcraft_io::vfs::ThreadContext::current();
             let (pool_depth, _pool_guard) = shared_read.as_ref().map_or((0, None), |c| {
                 let (d, g) = c.enter_pool(parent_tid);
                 (d, Some(g))
             });
             let done = solidcraft_kernel::map_on_threads(&jobs, workers, |job| -> LeftOutJobOut {
-                solidcraft_io::vfs::scoped(scope.clone(), || {
+                caller.run(|| {
                     solidcraft_io::vfs::allowing_hosts(&allowed_hosts, || {
                         solidcraft_doc::progress::watch_nested(progress.clone(), || {
                             if solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled() {
@@ -2167,7 +2167,7 @@ thread_local! {
     /// Linked STEP files parsed on this thread, for tests.
     static STEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Uncached file SHA-256 digests computed on this thread, for tests.
-    static FILE_HASH_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FILE_HASH_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// `Session::refresh()` calls made inside `update_links` on this thread, for tests.
     static UPDATE_LINKS_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -2671,7 +2671,7 @@ fn content_fingerprint(bytes: &[u8]) -> Option<String> {
 /// When `content` is `Some`, `whole` is computed lazily only if a legacy (non-`content-v1:`)
 /// digest comparison actually requests it. When `content` is `None`, `whole` is always `Some`.
 #[derive(Clone, Debug, PartialEq)]
-struct FileDigests {
+pub(super) struct FileDigests {
     /// `None` for an importer's file, a STEP file, or a design that can't be read.
     content: Option<String>,
     /// Whole-file SHA-256; `Some` whenever `content` is `None` or a legacy digest was requested.
@@ -2690,7 +2690,7 @@ impl FileDigests {
     }
 
     /// [`Self::of`], computing the legacy whole-file SHA-256 immediately when `need_whole` is set.
-    fn of_with_whole(bytes: &[u8], any: bool, need_whole: bool) -> Self {
+    pub(super) fn of_with_whole(bytes: &[u8], any: bool, need_whole: bool) -> Self {
         let content = if any { None } else { content_fingerprint(bytes) };
         Self::from_content_and_bytes(content, bytes, need_whole)
     }
@@ -2710,7 +2710,7 @@ impl FileDigests {
         if kept.starts_with(CONTENT_DIGEST_PREFIX) { Some(self.current()) } else { self.whole.as_deref() }
     }
 
-    fn matches(&self, kept: &str) -> bool {
+    pub(super) fn matches(&self, kept: &str) -> bool {
         self.against(kept) == Some(kept)
     }
 
@@ -6992,13 +6992,13 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
         let parent_tid = std::thread::current().id();
         let allowed_hosts = solidcraft_io::vfs::current_allowed_hosts();
         // Workers start unconfined: carry the caller's file scope so linked reads stay inside it.
-        let scope = solidcraft_io::vfs::current_scope();
+        let caller = solidcraft_io::vfs::ThreadContext::current();
         let (pool_depth, _pool_guard) = shared_read.as_ref().map_or((0, None), |c| {
             let (d, g) = c.enter_pool(parent_tid);
             (d, Some(g))
         });
         let par_results = solidcraft_kernel::map_on_threads(&eval_jobs, workers, |job| -> EvalJobOut {
-            solidcraft_io::vfs::scoped(scope.clone(), || {
+            caller.run(|| {
                 solidcraft_io::vfs::allowing_hosts(&allowed_hosts, || {
                     solidcraft_doc::progress::watch_nested(progress.clone(), || {
                         if solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled() {
