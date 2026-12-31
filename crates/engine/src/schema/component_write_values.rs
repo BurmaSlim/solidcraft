@@ -93,6 +93,10 @@ pub struct WriteFileRow {
     /// The version a save replaced (`saved`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
+    /// The design is open in another tab, which the window gave this call: it is read from that tab and its values are set there, as
+    /// one undo step, not saved. Its file and its backup stay as they are; it has no `backup` and no `records`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tab: bool,
     /// Where its placements ask for different values and nothing before `conflict` stops it: each side, one of which `choices` may
     /// name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,7 +151,9 @@ pub enum WriteState {
     LeftOut,
     /// Written.
     Saved,
-    /// Its save failed (`detail`).
+    /// A tab whose values were set in it, not saved.
+    ChangedInTab,
+    /// Its save failed, or its tab changed during the write and did not take its values (`detail`).
     Failed,
     /// Cancel came before it.
     Cancelled,
@@ -170,10 +176,13 @@ pub enum WriteReason {
     Newer,
     /// It is signed: not written yet.
     Signed,
-    /// It or its backup is open in a tab, or its backup is a file that this design or another file read here links.
+    /// It or its backup is open in a tab that this call can't write (none given, read-only, moves not yet captured, open twice, being
+    /// changed there), or its backup is a file that this design or another file read here links.
     OpenInTab,
     /// A link to it selects a configuration.
     Configuration,
+    /// A design open in a tab holds a record of it (`detail` names it): a tab takes in no file this call writes.
+    OwnerInTab,
     /// A file that holds a record of it is not written (`detail` names it and its first cause): it would hold a record of bytes that are
     /// not on disk.
     OwnerNotWritten,

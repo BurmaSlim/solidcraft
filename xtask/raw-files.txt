@@ -6,6 +6,7 @@
 # vfs has already allowed. `--print` lists the calls.
 crates/engine/src/agent_setup.rs settings files of the AI apps it sets up, and its own wrapper script
 crates/engine/src/cmd/also_export.rs its own staging folder, and whether the target is a link
+crates/engine/src/cmd/component_write_values.rs whether anything is at a backup's name, when vfs found nothing to read there
 crates/engine/src/cmd/design_link.rs where a link's file really is, to compare two paths
 crates/engine/src/cmd/file.rs installed KiCad versions, and where a path given to a command leads
 crates/engine/src/cmd/file_send.rs whether two paths are the same file

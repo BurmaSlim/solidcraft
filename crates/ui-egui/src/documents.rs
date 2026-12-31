@@ -129,6 +129,19 @@ impl DocSlot {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
 
+    /// Whether it holds anything but view state, so a write of values may not land in it: it was left out of the Model workspace or
+    /// its Model tab, or any of its work is kept (every field of its work counts, a new one too, until it is shown to be view state), or
+    /// a sketch, feature edit, checkpoint, Forms draft, Edit in Place, job, waiter or Assistant turn is under way in it.
+    pub(crate) fn holds_work(&self) -> bool {
+        let DocWork { bom, params, design_properties, dialog, inline_sketch, editing_state, tool, tab, link_parameters, link_parameters_reading } =
+            &self.work;
+        let model = self.views.active().kind == ViewKind::Model && tab.as_ref().is_none_or(|(tab, context, _)| tab == "MODEL" && context.is_none());
+        let kept = bom.is_some() || params.is_some() || design_properties.is_some() || dialog.is_some() || inline_sketch.is_some();
+        let kept = kept || editing_state.is_some() || tool.is_some() || link_parameters.is_some() || link_parameters_reading.is_some();
+        let under_way = !self.is_idle_for_background_release() || self.jobs.waits() || self.session.has_checkpoints();
+        !model || kept || under_way || self.session.forms_prototype.is_some() || self.edit_in_place.is_some()
+    }
+
     pub(crate) fn is_idle_for_background_release(&self) -> bool {
         self.session.active_sketch.is_none()
             && self.pending_feature_edit.is_none()
@@ -4206,7 +4219,7 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
 
 /// Whether `tab` (with design `uid`) is still targeted by an active Assistant turn outside its
 /// own slot or by an off-thread sketch refresh.
-fn is_tab_busy_elsewhere(app: &SolveApp, tab: u64, uid: u64) -> bool {
+pub(crate) fn is_tab_busy_elsewhere(app: &SolveApp, tab: u64, uid: u64) -> bool {
     app.agent_chat.is_busy_on_tab(tab) || app.docs.is_other_slot_busy_on_tab(tab) || app.sketch_refreshes.contains_key(&uid)
 }
 

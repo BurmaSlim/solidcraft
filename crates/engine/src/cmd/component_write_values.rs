@@ -74,8 +74,16 @@ pub(super) struct FileFacts {
     pub newer: bool,
     /// It carries signature records, valid or not.
     pub signed: bool,
-    /// It or its backup is open in a tab, or is this design's own file.
+    /// It or its backup is open in a tab that the call gave no snapshot of, or is this design's own file.
     pub in_tab: bool,
+    /// It is a design open in a tab that the call gave: read from that tab, and written there, never on disk.
+    pub tab: bool,
+    /// Why it is not written because of a tab: the tab it is open in can't be written there, or the backup of a tab's file is it or
+    /// its backup.
+    pub tab_refused: Option<String>,
+    /// A design open in a tab given whose live links record it (its file), whether or not that tab can be written: a tab takes in no file
+    /// written here.
+    pub tab_records: Option<String>,
     /// The real path of its backup, which its save replaces; `None`: a name that is refused.
     pub backup: Option<String>,
     /// The files its own links and its drawings' sources lead to, each as it names them.
@@ -255,7 +263,9 @@ fn reasons_before_preparing(f: &FileFacts) -> Vec<Reason> {
     if f.signed {
         r.push((WriteReason::Signed, "signed design: not written yet".into()));
     }
-    if f.in_tab {
+    if let Some(why) = &f.tab_refused {
+        r.push((WriteReason::OpenInTab, why.clone()));
+    } else if f.in_tab {
         r.push((WriteReason::OpenInTab, "open in a tab: write from there, or close it".into()));
     } else if let Some(who) = &f.backup_named {
         let backup = solidcraft_io::backup_path(Path::new(&f.path));
@@ -355,7 +365,8 @@ impl Graph {
                 if owner != child && links[owner].insert(child) {
                     owners[child] += 1;
                 }
-                if p.records && !recorders[child].contains(&owner) {
+                // A tab's file is not replaced: no file records it.
+                if p.records && !f.tab && !recorders[child].contains(&owner) {
                     recorders[child].push(owner);
                     records[owner].push(child);
                 }
@@ -408,7 +419,15 @@ impl Graph {
 pub(super) fn decide(facts: &[FileFacts]) -> Vec<WriteFileRow> {
     let graph = Graph::of(facts);
     let n = facts.len();
-    let own: Vec<Vec<Reason>> = facts.iter().map(reasons).collect();
+    let mut own: Vec<Vec<Reason>> = facts.iter().map(reasons).collect();
+    // A tab takes in no file written here: a file on disk a tab records is left out, naming the tab.
+    for i in (0..n).filter(|&i| !facts[i].tab) {
+        let tab = graph.recorders[i].iter().filter(|&&r| facts[r].tab).map(|&r| &facts[r].path).min();
+        if let Some(tab) = tab.or(facts[i].tab_records.as_ref()) {
+            let said = format!("`{}`, which links it, is open in a tab: write values from that tab", file_name(tab));
+            own[i].push((WriteReason::OwnerInTab, said));
+        }
+    }
     let early = |i: usize| own[i].iter().any(|(r, _)| *r < WriteReason::OwnerNotWritten);
     let stopped: Vec<bool> = own.iter().map(|r| !r.is_empty()).collect();
     let writes: Vec<bool> = facts.iter().map(|f| !changes(f).is_empty()).collect();
@@ -461,6 +480,7 @@ pub(super) fn decide(facts: &[FileFacts]) -> Vec<WriteFileRow> {
             reason: None,
             detail: None,
             backup: None,
+            tab: f.tab,
             sides: Vec::new(),
             chosen: None,
             still_differ: Vec::new(),
@@ -624,6 +644,10 @@ struct Node {
     doc: Option<Document>,
     /// It prepared at the new values.
     prepared: Option<Session>,
+    /// The tab given that it is read from and written in.
+    tab: Option<usize>,
+    /// The digest of its design prepared in its tab ([`tab_content`]).
+    content: Option<String>,
 }
 
 /// A design link of this design (`owner` `None`) or of a file read here to a design file (`child` `None`: this design's own file).
@@ -672,21 +696,39 @@ pub struct Plan {
     design: craft_plugin::DesignToken,
     path: Option<String>,
     tabs: Vec<String>,
+    /// The version of each tab given, by its file as opened.
+    given: Vec<(String, TabVersion)>,
+    /// Each `ready` tab's design prepared at its new values, by its row's path.
+    edits: BTreeMap<String, TabEdit>,
     preferences: Preferences,
     /// [`FileFacts::seen`] of each file.
     stamps: Vec<(String, Option<FileStamp>)>,
+    /// The design's drawing files, whose names a save must not replace.
+    drawings: BTreeMap<u64, String>,
+}
+
+/// The tabs given as a plan keeps them.
+fn versions(given: &[TabSnapshot]) -> Vec<(String, TabVersion)> {
+    given.iter().map(|tab| (tab.path.clone(), tab.version.clone())).collect()
 }
 
 impl Plan {
-    /// Whether the design and the tabs are the ones it was worked out from.
-    fn fits(&self, s: &Session) -> bool {
-        Arc::ptr_eq(&self.doc, &s.doc) && self.design == s.design_token() && self.path == s.path && self.tabs == s.open_designs.files()
+    /// Whether the design, the tabs and the tabs given (`given`) are the ones it was worked out from.
+    fn fits(&self, s: &Session, given: &[TabSnapshot]) -> bool {
+        let same = |((path, version), tab): (&(String, TabVersion), &TabSnapshot)| *path == tab.path && version.same(&tab.version);
+        Arc::ptr_eq(&self.doc, &s.doc)
+            && self.design == s.design_token()
+            && self.path == s.path
+            && self.tabs == s.open_designs.files()
+            && self.drawings == s.drawing_files
+            && self.given.len() == given.len()
+            && self.given.iter().zip(given).all(same)
     }
 
-    /// Whether everything it was worked out from is as it was: the design and the tabs, the preferences, and each file's size and time,
-    /// whether it is written or not. No file is read.
-    pub fn is_current(&self, s: &Session) -> bool {
-        self.fits(s) && self.preferences == Preferences::of(s) && self.stamps.iter().all(|(name, then)| stamp(name) == *then)
+    /// Whether everything it was worked out from is as it was: the design, the tabs and those given, the preferences, and each file's size
+    /// and time, whether it is written or not. No file is read.
+    pub fn is_current(&self, s: &Session, given: &[TabSnapshot]) -> bool {
+        self.fits(s, given) && self.preferences == Preferences::of(s) && self.stamps.iter().all(|(name, then)| stamp(name) == *then)
     }
 
     fn rows(&self) -> Vec<WriteFileRow> {
@@ -708,6 +750,122 @@ impl Caller {
 
     fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         self.access.run(f)
+    }
+}
+
+/// A design open in another tab, as its snapshot was taken: an edit made from the snapshot is adopted only by the tab as it was then.
+#[derive(Clone)]
+pub struct TabVersion {
+    uid: u64,
+    revision: craft_plugin::DesignToken,
+    doc: Arc<Document>,
+    read_only: bool,
+    pending_moves: BTreeMap<u64, solidcraft_doc::Mat>,
+    /// Its drawing files, whose names a save must not replace.
+    drawings: BTreeMap<u64, String>,
+    /// The window is changing it (a sketch, a feature edit, a dialog or tool, a change computing or waiting, an assistant's turn), or a
+    /// mode is open in it (Assemble, Annotate), whose Cancel or Finish would take an edit made now with it.
+    busy: bool,
+}
+
+impl TabVersion {
+    fn of(s: &Session, busy: bool) -> Self {
+        let (revision, doc, read_only, pending_moves) = (s.design_token(), s.doc.clone(), s.read_only, s.pending_moves.clone());
+        // What the session is in the middle of, which a later Cancel, Finish or landing would take an edit made now with.
+        let held = s.mode_entry().is_some() || s.active_sketch.is_some() || s.sketch_entry.is_some() || s.active_sheet_sketch.is_some();
+        let held = held || s.has_checkpoints() || s.forms_prototype.is_some() || s.recheck.is_some() || s.provisional;
+        let held = held || s.sketch_finish_pending || !s.pending_move_records.is_empty();
+        let busy = busy || held || !s.pending_joint_bases.is_empty();
+        Self { uid: s.uid, revision, doc, read_only, pending_moves, drawings: s.drawing_files.clone(), busy }
+    }
+
+    /// Whether `other` is the same tab as it was.
+    fn same(&self, other: &TabVersion) -> bool {
+        self.uid == other.uid
+            && self.revision == other.revision
+            && (Arc::ptr_eq(&self.doc, &other.doc) || self.doc == other.doc)
+            && self.read_only == other.read_only
+            && self.pending_moves == other.pending_moves
+            && self.drawings == other.drawings
+            && self.busy == other.busy
+    }
+
+    /// What the token binds of it.
+    fn bound(&self) -> Value {
+        json!([self.uid, self.revision.document_id, self.revision.revision, self.read_only, !self.pending_moves.is_empty(), self.busy])
+    }
+}
+
+/// A design open in another tab, as the window gives it to a preview or a write: a copy of its session, every unsaved edit in it.
+pub struct TabSnapshot {
+    /// Its file, as it was opened.
+    path: String,
+    version: TabVersion,
+    session: Session,
+    /// It carries signature records, which a save of it would have to keep.
+    signed: bool,
+}
+
+impl TabSnapshot {
+    /// The tab `s`, which the window is changing when `busy`; none for a design without a file, which is no destination.
+    pub fn of(s: &Session, busy: bool) -> Option<Self> {
+        let path = s.path.clone()?;
+        let mut session = s.scratch();
+        session.path = Some(path.clone());
+        Some(Self { path, version: TabVersion::of(s, busy), session, signed: s.provenance_chain.is_some() })
+    }
+
+    /// Why this tab can't be written there.
+    fn refused(&self) -> Option<String> {
+        let v = &self.version;
+        let why = match () {
+            () if v.read_only => "open read-only in a tab: Save As there first",
+            () if !v.pending_moves.is_empty() => "its tab has moves not yet captured: finish them first",
+            () if v.busy => "being changed in its tab, or not in Model: finish there and switch it to Model first",
+            () => return None,
+        };
+        Some(why.to_owned())
+    }
+}
+
+/// The values a write set in a design open in another tab, for the window to adopt there ([`adopt_link_values`]), with what it was
+/// prepared from: its row's path, the facts of its file, who passed each value, and the digest of the design prepared.
+pub struct TabEdit {
+    path: String,
+    version: TabVersion,
+    session: Session,
+    facts: FileFacts,
+    from: BTreeMap<String, Vec<String>>,
+    content: String,
+}
+
+impl TabEdit {
+    /// The tab's session, by its uid.
+    pub fn uid(&self) -> u64 {
+        self.version.uid
+    }
+}
+
+const TAB_CHANGED: &str = "the design changed in its tab during the write; preview again";
+
+/// Adopt `edit` in its tab (`None`: closed), with whether the window is changing it, as one undo step there, when the tab is as the edit
+/// was prepared from; else, or when the tab can't take it, that tab's row in `reply` is `failed` and nothing else changes: nothing records
+/// a tab.
+pub fn adopt_link_values(edit: TabEdit, tab: Option<(&mut Session, bool)>, reply: &mut Value) {
+    let adopted = match tab {
+        Some((tab, busy)) if edit.version.same(&TabVersion::of(tab, busy)) => {
+            let selection = tab.selection.clone();
+            let accepted = tab.accept_computed(edit.session).map_err(|e| format!("{TAB_CHANGED}: {e}"));
+            tab.selection = selection;
+            accepted
+        }
+        _ => Err(TAB_CHANGED.to_owned()),
+    };
+    if let Err(why) = adopted
+        && let Some(row) = reply["files"].as_array_mut().into_iter().flatten().find(|row| row["path"] == edit.path.as_str())
+    {
+        row["state"] = json!(WriteState::Failed);
+        row["detail"] = json!(why);
     }
 }
 
@@ -744,15 +902,15 @@ fn going<T>(_: &T) -> bool {
 /// [`prepare_plan`], with its refusal of a choice set aside: tests.
 #[cfg(test)]
 fn prepare(s: &Session, request: &Request) -> Option<Plan> {
-    prepare_plan(s, request).ok().flatten()
+    prepare_plan(s, request, &[]).ok().flatten()
 }
 
 /// What writing `request` would do. It changes nothing, in this design or on disk. `None`: cancelled. A choice is refused before the file
 /// it is for is prepared.
-fn prepare_plan(s: &Session, request: &Request) -> Result<Option<Plan>> {
+fn prepare_plan(s: &Session, request: &Request, given: &[TabSnapshot]) -> Result<Option<Plan>> {
     // Taken before anything is read.
-    let (tabs, preferences) = (s.open_designs.files(), Preferences::of(s));
-    let (facts, mut saves, stamps) = gather(s, request, &tabs).map_err(|why| bad(CMD, format!("`choices`: {why}")))?;
+    let (tabs, preferences, drawings) = (s.open_designs.files(), Preferences::of(s), s.drawing_files.clone());
+    let (facts, mut saves, stamps, mut edits) = gather(s, request, &tabs, given).map_err(|why| bad(CMD, format!("`choices`: {why}")))?;
     let files: Vec<_> = decide(&facts)
         .into_iter()
         .map(|row| {
@@ -762,25 +920,64 @@ fn prepare_plan(s: &Session, request: &Request) -> Result<Option<Plan>> {
         .collect();
     let design = s.design_token();
     let candidates: Vec<_> = facts.iter().map(|f| (&f.path, &f.digest)).collect();
-    let rows: Vec<_> = files.iter().map(|(row, save)| (row, save.as_ref().map(|s| &s.content))).collect();
-    let bound = json!({"design": [design.document_id, design.revision, s.path], "tabs": tabs, "files": candidates, "request": request.given,
-        "rows": rows});
+    let rows: Vec<_> =
+        files.iter().map(|(row, save)| (row, save.as_ref().map(|s| &s.content).or_else(|| edits.get(&row.path).map(|e| &e.content)))).collect();
+    let given_bound: Vec<_> = given.iter().map(|tab| json!([tab.path, tab.version.bound()])).collect();
+    // Which tab each tab row's values go to.
+    let recipients: Vec<_> = edits.iter().map(|(path, edit)| (path, edit.version.uid)).collect();
+    let bound = json!({"design": [design.document_id, design.revision, s.path], "tabs": tabs, "given": given_bound, "files": candidates,
+        "request": request.given, "rows": rows, "recipients": recipients});
     let token = DesignLink::file_digest(&serde_json::to_vec(&bound).unwrap_or_default());
     cancel_before(usize::MAX);
     let (doc, path, choices, request) = (s.doc.clone(), s.path.clone(), request.choices.clone(), request.given.clone());
-    let plan = Plan { files, token, request, choices, doc, design, path, tabs, preferences, stamps };
+    let ready: BTreeSet<&String> = files.iter().filter(|(row, _)| row.tab && row.state == WriteState::Ready).map(|(row, _)| &row.path).collect();
+    edits.retain(|path, _| ready.contains(path));
+    let given = versions(given);
+    let plan = Plan { files, token, request, choices, doc, design, path, tabs, given, edits, preferences, stamps, drawings };
     Ok((!solidcraft_doc::progress::cancelled()).then_some(plan))
 }
 
 /// Every fact about every design file this design reaches and every placement of it, and the saves of the files written, made at the
 /// new values with the records of the files they record; with every stamp taken. Reads files; writes none. Why a choice is refused.
-type Gathered = (Vec<FileFacts>, BTreeMap<String, Save>, Vec<(String, Option<FileStamp>)>);
+type Gathered = (Vec<FileFacts>, BTreeMap<String, Save>, Vec<(String, Option<FileStamp>)>, BTreeMap<String, TabEdit>);
 
-fn gather(s: &Session, request: &Request, tabs: &[String]) -> std::result::Result<Gathered, String> {
+fn gather(s: &Session, request: &Request, tabs: &[String], given: &[TabSnapshot]) -> std::result::Result<Gathered, String> {
     // This design's own file is never one of its rows (a design saved over a file it links): a link to it from a file closes a loop.
     let own = s.path.as_deref().and_then(opened_file);
     let open = tabs.iter().take_while(going).filter_map(|name| opened_file(name)).chain(own.clone()).collect();
-    let (mut nodes, mut facts, edges, mut stamps) = read_all(s, &open, own.as_ref());
+    // The tabs given, by the file each leads to: two of one file are both said.
+    let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, tab) in given.iter().enumerate().take_while(going) {
+        if let Some(file) = opened_file(&tab.path) {
+            by_file.entry(file).or_default().push(i);
+        }
+    }
+    let read = Given { open: &open, tabs: given, by_file: &by_file };
+    let (mut nodes, mut facts, edges, mut stamps) = read_all(s, &read, own.as_ref());
+    // What each tab given records and names in its live design, whatever its own row: two tabs of one file, or one that can't be written,
+    // still hold their records. Its own backup is what its file was: a file this call would replace there is left out.
+    let mut tab_names: Vec<(String, BTreeSet<String>)> = Vec::new();
+    let backed = given.iter().filter_map(|tab| Some((opened_file(&tab.path)?, true))).chain(own.clone().map(|own| (own, false)));
+    for (file, tab) in backed.take_while(going).collect::<Vec<_>>() {
+        let backup = real(&solidcraft_io::backup_path(Path::new(&file)));
+        for f in facts.iter_mut().filter(|f| !f.tab && (f.path == backup || f.backup.as_ref() == Some(&backup))) {
+            let what = if f.path == backup { "this file" } else { "its backup" };
+            let whose = if tab { format!("`{}`, open in a tab,", file_name(&file)) } else { "this design's file".to_owned() };
+            f.tab_refused = Some(format!("the backup of {whose} is {what}"));
+        }
+    }
+    for tab in given.iter().take_while(going) {
+        let Some(file) = opened_file(&tab.path) else { continue };
+        let doc = &tab.session.doc;
+        let records = doc.links.values().filter(|l| l.is_design() && l.file_sha256.is_some()).filter_map(|l| linked_file(Some(&tab.path), &l.path));
+        for child in records.collect::<Vec<_>>() {
+            if let Some(f) = facts.iter_mut().find(|f| f.path == child && f.path != file && !f.tab) {
+                f.tab_records = Some(f.tab_records.take().map_or_else(|| file.clone(), |was| was.min(file.clone())));
+            }
+        }
+        let names = link_paths(doc).chain(tab.session.drawing_files.values().map(String::as_str));
+        tab_names.push((file, names.filter_map(|name| linked_file(Some(&tab.path), name)).collect()));
+    }
     // A choice names a file read and a link to it, before anything is prepared.
     for c in &request.choices {
         let file = facts.iter().position(|f| f.path == c.file).ok_or_else(|| format!("`{}` is no design file read here", file_name(&c.file)))?;
@@ -791,7 +988,9 @@ fn gather(s: &Session, request: &Request, tabs: &[String]) -> std::result::Resul
         }
     }
     stamps.extend(facts.iter().filter_map(|f| f.seen.clone()));
-    let linked = link_paths(&s.doc).take_while(going).filter_map(|path| linked_file(s.path.as_deref(), path)).collect();
+    // What this design names: its links, its drawings' sources and the files of its drawings.
+    let drawings = s.drawing_files.values().map(String::as_str);
+    let linked = link_paths(&s.doc).chain(drawings).take_while(going).filter_map(|path| linked_file(s.path.as_deref(), path)).collect();
     let order = chains(&edges, &mut facts, own.as_deref());
     // The files of the chosen component: its file and every file below it.
     let mut below = vec![request.component.is_none(); facts.len()];
@@ -804,16 +1003,71 @@ fn gather(s: &Session, request: &Request, tabs: &[String]) -> std::result::Resul
     for ((f, node), below) in facts.iter_mut().zip(&nodes).zip(below) {
         f.chosen = request.chooses(&node.named, below);
     }
-    prepare_each(s, &mut nodes, &mut facts, &edges, &order, &request.choices)?;
-    name_backups(&linked, &mut facts);
+    prepare_each(s, &mut nodes, &mut facts, &edges, &order, &request.choices, given)?;
+    name_backups(&linked, &tab_names, &mut facts);
+    // Nor a backup that holds anything but a design.
+    for f in facts.iter_mut().filter(|f| f.backup.is_some() && f.backup_named.is_none() && f.tab_refused.is_none() && !f.in_tab) {
+        f.tab_refused = backup_kept(&solidcraft_io::backup_path(Path::new(&f.path)));
+    }
     let saves = make_bytes(s, &mut nodes, &mut facts, &edges, &order);
-    Ok((facts, saves, stamps))
+    // Each tab's prepared design, with the version it was prepared from.
+    let edits = facts
+        .iter()
+        .zip(&mut nodes)
+        .filter(|(f, _)| f.tab)
+        .filter_map(|(f, node)| {
+            let tab = &given[node.tab?];
+            let (session, content) = (node.prepared.take()?, node.content.take()?);
+            let (path, version, facts, from) = (f.path.clone(), tab.version.clone(), f.clone(), passed_from(s, f));
+            Some((path.clone(), TabEdit { path, version, session, facts, from, content }))
+        })
+        .collect();
+    Ok((facts, saves, stamps, edits))
+}
+
+/// The digest of the design a tab was prepared as, encoded as a design container would hold it (with any images or files it keeps), on a copy: what the token binds of it. `None`: it can't be
+/// encoded, and the tab is not written.
+fn tab_content(session: &Session, path: &str) -> Option<String> {
+    let mut copy = session.scratch();
+    copy.path = Some(path.to_owned());
+    let encoded = file::save_bytes(&mut copy, path, true).ok()?;
+    content(&encoded.bytes, true).ok()
+}
+
+/// Each `ready` tab of `plan` prepared again from its snapshot now, `given`, in the call that adopts it: the edit adopted is made from the
+/// tab as it is. False when one comes out otherwise than the preview's, or can't be prepared: nothing is written, and the preview is made
+/// again.
+fn fresh_tabs(s: &Session, plan: &mut Plan, given: &[TabSnapshot]) -> bool {
+    plan.edits.values_mut().all(|edit| {
+        // The tab previewed, and the only one open on its file.
+        let open: Vec<&TabSnapshot> = given.iter().filter(|tab| opened_file(&tab.path).as_deref() == Some(edit.path.as_str())).collect();
+        let [tab] = open[..] else { return false };
+        if tab.version.uid != edit.version.uid {
+            return false;
+        }
+        let (changes, builds) = (changes(&edit.facts), builds(&edit.facts));
+        let (prepared, made) = prepare_tab(tab, &edit.facts, &changes, &builds, &edit.from, s.validation());
+        match made.filter(|_| prepared.fails.is_none()) {
+            Some((session, content)) if content == edit.content => {
+                (edit.session, edit.version) = (session, tab.version.clone());
+                true
+            }
+            _ => false,
+        }
+    })
+}
+
+/// What a read of a file is told of the tabs: the files open in a tab, the tabs given and, by file, which of them it is open in.
+struct Given<'a> {
+    open: &'a BTreeSet<String>,
+    tabs: &'a [TabSnapshot],
+    by_file: &'a BTreeMap<String, Vec<usize>>,
 }
 
 /// Every design file this design reaches through design links, also through links that pass no values, each read once by its real path,
 /// stamped just before; and each link. A file that can't be read has no links. The STEP and importer files the designs link are stamped:
 /// a design saved without their bodies reads them back when it is opened.
-fn read_all(s: &Session, open: &BTreeSet<String>, own: Option<&String>) -> (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<(String, Option<FileStamp>)>) {
+fn read_all(s: &Session, given: &Given, own: Option<&String>) -> (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<(String, Option<FileStamp>)>) {
     let (mut nodes, mut facts, mut edges, mut stamps): (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<_>) = Default::default();
     // A file is one node by its real path, whatever refuses one of its names: a refusal is its placement's.
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
@@ -855,13 +1109,13 @@ fn read_all(s: &Session, open: &BTreeSet<String>, own: Option<&String>) -> (Vec<
                 Named::File(path) | Named::Refused(path) => Some(match index.get(path) {
                     // Read now through a name that is not refused, when every name before it was.
                     Some(&at) if matches!(file, Named::File(_)) && matches!(nodes[at].named, Named::Refused(_)) => {
-                        (nodes[at], facts[at]) = read_node(open, &file, &whole, from);
+                        (nodes[at], facts[at]) = read_node(given, &file, &whole, from);
                         todo.push(Some(at));
                         at
                     }
                     Some(&at) => at,
                     None => {
-                        let (node, f) = read_node(open, &file, &whole, from);
+                        let (node, f) = read_node(given, &file, &whole, from);
                         index.insert(path.clone(), nodes.len());
                         todo.push(Some(nodes.len()));
                         nodes.push(node);
@@ -877,8 +1131,9 @@ fn read_all(s: &Session, open: &BTreeSet<String>, own: Option<&String>) -> (Vec<
 }
 
 /// The facts of one file, from one read of it through `whole`, the name the design at `from` links it by (its stamp taken just before),
-/// and that read. `open`: the files of the tabs and this design's.
-fn read_node(open: &BTreeSet<String>, file: &Named, whole: &Path, from: Option<&str>) -> (Node, FileFacts) {
+/// and that read. A design open in a tab given is read from that tab: its values, its links and what they pass are the tab's; its bytes on
+/// disk are read for what the links that record them compare.
+fn read_node(given: &Given, file: &Named, whole: &Path, from: Option<&str>) -> (Node, FileFacts) {
     let path = match file {
         Named::File(path) | Named::Refused(path) => path.clone(),
     };
@@ -900,21 +1155,42 @@ fn read_node(open: &BTreeSet<String>, file: &Named, whole: &Path, from: Option<&
         (Some(Err(why)), _) | (_, Some(Err(why))) => Some(why.clone()),
         _ => None,
     };
-    let doc = doc.and_then(std::result::Result::ok);
+    let mut doc = doc.and_then(std::result::Result::ok);
     let disk = seen.as_ref().and_then(|(_, then)| *then);
     let mut f = FileFacts { digest, seen, ..FileFacts::default() };
-    // A write replaces the file and its backup.
-    if reads {
+    let mut carries = bytes.is_some_and(|bytes| signed(bytes));
+    // Its own links and its drawings' sources, as it names them: a tab's file as saved still names them too.
+    let names = |doc: &Document| -> BTreeSet<String> { link_paths(doc).filter_map(|name| linked_file(Some(&path), name)).collect() };
+    let saved_names = doc.as_ref().map(names).unwrap_or_default();
+    let tabs = if reads { given.by_file.get(&path).map_or(&[][..], Vec::as_slice) } else { &[] };
+    let tab = match tabs {
+        [] => None,
+        [one] => {
+            let tab = &given.tabs[*one];
+            // Its file on disk is still read: a tab whose file can't be read, or read as a design, can't have its links' records checked.
+            (doc, carries) = (Some((*tab.session.doc).clone()), carries || tab.signed);
+            f.tab_refused = tab.refused();
+            f.tab = f.tab_refused.is_none();
+            Some(*one)
+        }
+        _ => {
+            f.tab_refused = Some("open in two tabs: close one".to_owned());
+            None
+        }
+    };
+    // A write replaces the file and its backup; a tab's are not replaced.
+    if reads && tabs.is_empty() {
         let backup = real(&solidcraft_io::backup_path(Path::new(&path)));
-        f.in_tab = open.contains(&path) || open.contains(&backup);
+        f.in_tab = given.open.contains(&path) || given.open.contains(&backup);
         f.backup = Some(backup);
-        // Its own links and its drawings' sources, as it names them.
-        let names = |doc: &Document| link_paths(doc).filter_map(|name| linked_file(Some(&path), name)).collect();
+    }
+    if reads {
         f.names = doc.as_ref().map(names).unwrap_or_default();
+        f.names.extend(saved_names);
     }
     if let Some(doc) = &doc {
         f.newer = doc.newer_file.is_some() || doc.drawings.iter().any(|drawing| drawing.newer_file.is_some());
-        f.signed = bytes.is_some_and(|bytes| signed(bytes));
+        f.signed = carries;
         f.own = doc.own_parameter_values();
         let driven = |name: &str| {
             let drives = |effect: &_| matches!(effect, solidcraft_doc::config::RuleEffect::DriveParameter { parameter, .. } if parameter == name);
@@ -933,7 +1209,27 @@ fn read_node(open: &BTreeSet<String>, file: &Named, whole: &Path, from: Option<&
     }
     (f.path, f.unreadable) = (path, unreadable);
     let read = read.and_then(std::result::Result::ok).map(|bytes| Read { file: whole.to_path_buf(), bytes, disk });
-    (Node { named: file.clone(), read, doc, prepared: None }, f)
+    (Node { named: file.clone(), read, doc, prepared: None, tab, content: None }, f)
+}
+
+/// Why a save must not replace `backup`: it holds anything but a design, or can't be read. None is there to replace, or it is a design,
+/// which the names read here protect.
+fn backup_kept(backup: &Path) -> Option<String> {
+    let name = || file_name(&backup.display().to_string());
+    match solidcraft_io::vfs::read(&backup.display().to_string(), solidcraft_io::limits::max_design_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && no_entry(backup) => None,
+        Err(e) => Some(format!("its backup `{}` can't be read ({e}): move it first", name())),
+        Ok(bytes) => {
+            super::read_document(backup, &bytes, false).is_err().then(|| format!("its backup `{}` is not a design file: move it first", name()))
+        }
+    }
+}
+
+/// Whether no directory entry is at `path`, not following a symlink: only "not found" says so (tests: a name no system takes fails).
+fn no_entry(path: &Path) -> bool {
+    #[cfg(test)]
+    let path = if FAIL_LOOKUP.with(std::cell::Cell::get) { Path::new("\0") } else { path };
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Marks each file in a loop of links (one that links a file that links it back, at any level, this design's own file too) and each file
@@ -1026,27 +1322,39 @@ fn prepare_each(
     edges: &[Edge],
     order: &[usize],
     choices: &[Choice],
+    given: &[TabSnapshot],
 ) -> std::result::Result<(), String> {
     let mut possible = vec![false; facts.len()];
     for &at in order.iter().take_while(going) {
         let placed: Vec<(&Edge, PlacementFacts)> =
             edges.iter().filter(|e| e.child == Some(at)).filter_map(|e| Some((e, placement_facts(s, nodes, facts, e, at)?))).collect();
-        let free = placed.iter().all(|(e, p)| !p.records || e.owner.is_none_or(|o| possible[o]));
+        // No file records a tab; a tab takes in no file written here.
+        let free =
+            facts[at].tab || (facts[at].tab_records.is_none() && placed.iter().all(|(e, p)| !p.records || e.owner.is_none_or(|o| possible[o])));
         let f = &mut facts[at];
         f.placements = placed.into_iter().map(|(_, p)| p).collect();
         f.choice = choices.iter().find(|c| c.file == f.path).map(|c| (c.held_in.clone(), c.component));
         if let Some(why) = choice_refused(f) {
             return Err(why);
         }
-        if needs_preparing(f)
-            && free
-            && let Some(read) = &nodes[at].read
-        {
-            let (prepared, session) = prepare_file(read, &changes(f), &builds(f), &passed_from(s, f), s.validation());
-            f.prepared = Some(prepared);
-            nodes[at].prepared = session;
+        if needs_preparing(f) && free {
+            let (changes, builds, from) = (changes(f), builds(f), passed_from(s, f));
+            let made = match (nodes[at].tab.filter(|_| f.tab), &nodes[at].read) {
+                (Some(tab), _) => {
+                    let (prepared, made) = prepare_tab(&given[tab], f, &changes, &builds, &from, s.validation());
+                    let (session, content) = made.unzip();
+                    nodes[at].content = content;
+                    Some((prepared, session))
+                }
+                (None, Some(read)) => Some(prepare_file(read, &changes, &builds, &from, s.validation())),
+                (None, None) => None,
+            };
+            if let Some((prepared, session)) = made {
+                f.prepared = Some(prepared);
+                nodes[at].prepared = session;
+            }
         }
-        possible[at] = free && reasons_before_preparing(f).is_empty() && f.prepared.as_ref().is_none_or(|p| p.fails.is_none());
+        possible[at] = !f.tab && free && reasons_before_preparing(f).is_empty() && f.prepared.as_ref().is_none_or(|p| p.fails.is_none());
     }
     Ok(())
 }
@@ -1084,8 +1392,8 @@ fn placement_facts(s: &Session, nodes: &[Node], facts: &[FileFacts], e: &Edge, a
 /// its drawings' sources lead to), the file itself, then the other files in path order, whatever their rows; each name as the design
 /// that holds it makes it whole. Names are compared, so a file reached under another name (a link to it, another spelling) is not found,
 /// and a font file a sketch text reads is not asked.
-fn name_backups(design: &BTreeSet<String>, facts: &mut [FileFacts]) {
-    let names: Vec<(String, BTreeSet<String>)> = facts.iter().map(|f| (f.path.clone(), f.names.clone())).collect();
+fn name_backups(design: &BTreeSet<String>, tabs: &[(String, BTreeSet<String>)], facts: &mut [FileFacts]) {
+    let names: Vec<(String, BTreeSet<String>)> = facts.iter().map(|f| (f.path.clone(), f.names.clone())).chain(tabs.iter().cloned()).collect();
     for f in facts.iter_mut() {
         let Some(backup) = &f.backup else { continue };
         let by = |(path, _): &&(String, BTreeSet<String>)| match path == &f.path {
@@ -1233,18 +1541,62 @@ fn prepare_file(
     from: &BTreeMap<String, Vec<String>>,
     validation: solidcraft_kernel::Validation,
 ) -> (Prepared, Option<Session>) {
-    let mut session = match opened(read, validation) {
-        Ok(session) => session,
-        Err(why) => return (Prepared { fails: Some(why), ..Prepared::default() }, None),
-    };
+    match opened(read, validation) {
+        Ok(session) => prepared_at(session, &read.file.display().to_string(), changes, builds, from, None),
+        Err(why) => (Prepared { fails: Some(why), ..Prepared::default() }, None),
+    }
+}
+
+/// The design open in the tab `tab` prepared at the values `changes` gives it, on a copy of its session that holds every unsaved edit
+/// in it, as one undo step there. As a file's, but for what only bytes can show; and every placement on another side of a choice must
+/// build it, as its file's own owners would.
+fn prepare_tab(
+    tab: &TabSnapshot,
+    f: &FileFacts,
+    changes: &[WriteChange],
+    builds: &[Build],
+    from: &BTreeMap<String, Vec<String>>,
+    validation: solidcraft_kernel::Validation,
+) -> (Prepared, Option<(Session, String)>) {
+    let mut session = tab.session.scratch();
+    session.path = Some(tab.path.clone());
+    session.set_validation(validation);
+    let (mut prepared, session) = prepared_at(session, &tab.path, changes, builds, from, Some(f));
+    let Some(session) = session else { return (prepared, None) };
+    match tab_content(&session, &tab.path) {
+        Some(content) => (prepared, Some((session, content))),
+        None => {
+            prepared.fails = Some("its design at the new values could not be encoded to compare it with the preview".to_owned());
+            (prepared, None)
+        }
+    }
+}
+
+/// `session` (the design at `path`) set to the values `changes` gives it, with every check a file prepared at them gets; `tab`: the
+/// facts of a tab, whose placements on another side are built here too.
+fn prepared_at(
+    mut session: Session,
+    path: &str,
+    changes: &[WriteChange],
+    builds: &[Build],
+    from: &BTreeMap<String, Vec<String>>,
+    tab: Option<&FileFacts>,
+) -> (Prepared, Option<Session>) {
     let set: serde_json::Map<String, Value> = changes.iter().map(|c| (c.name.clone(), Value::String(c.new.clone()))).collect();
     let (changed, kept) =
         collect_kept(|| with_own_report(|| crate::frames::apart(|| session.execute("parameters.change", &json!({"changes": set})))));
     let refused = || builds_differently(&session.doc, builds);
     // A link builds only a design with a solid body: the file's own edit can suppress its last one (a rule that reads a value changed).
-    let bodiless = || super::session_bodies(&session, &read.file.display().to_string(), false, false).err().map(|e| e.to_string());
-    let fails =
-        changed.err().map(|e| e.to_string()).or_else(|| kept.into_iter().next()).or_else(|| failing(&session)).or_else(bodiless).or_else(refused);
+    let bodiless = || super::session_bodies(&session, path, false, false).err().map(|e| e.to_string());
+    let aside = || tab.and_then(|f| aside_bodies(&session, path, f).err());
+    let fails = changed
+        .err()
+        .map(|e| e.to_string())
+        .or_else(|| kept.into_iter().next())
+        .or_else(|| failing(&session))
+        .or_else(bodiless)
+        .or_else(refused)
+        .or_else(aside);
     // After the change, which takes away what an earlier write set: each parameter written now names who passed its value.
     for c in changes.iter().filter(|_| fails.is_none()) {
         if let Some(owners) = from.get(&c.name) {
@@ -1275,7 +1627,9 @@ fn make_bytes(s: &Session, nodes: &mut [Node], facts: &mut [FileFacts], edges: &
             decide(facts).into_iter().filter(|row| row.state == WriteState::Ready).filter_map(|row| index.get(&row.path).copied()).collect();
         let mut saves: BTreeMap<usize, Save> = BTreeMap::new();
         let mut late = None;
-        for &at in order.iter().rev().filter(|at| set.contains(at)) {
+        // A tab is written in its tab: it has no bytes.
+        let files: Vec<usize> = order.iter().rev().copied().filter(|at| set.contains(at) && !facts[*at].tab).collect();
+        for at in files {
             if !going(&at) {
                 return BTreeMap::new();
             }
@@ -1589,7 +1943,7 @@ fn content(bytes: &[u8], container: bool) -> solidcraft_io::Result<String> {
 /// Carry out `plan` in the design it was worked out from, when that and the tabs are as they were and `preview` is its token: save each
 /// `ready` file, in path order, and record in this design what each saved file holds. Otherwise nothing is written and the plan comes back.
 /// `None`: cancelled before the first save.
-fn publish(s: &mut Session, plan: Plan, preview: &str) -> Result<Option<std::result::Result<Vec<WriteFileRow>, Plan>>> {
+fn publish(s: &mut Session, plan: Plan, preview: &str, given: &[TabSnapshot]) -> Result<Option<std::result::Result<Vec<WriteFileRow>, Plan>>> {
     if s.open_designs.copy {
         return Err(bad(CMD, "values are written from the open design, not from a copy of it"));
     }
@@ -1597,17 +1951,19 @@ fn publish(s: &mut Session, plan: Plan, preview: &str) -> Result<Option<std::res
     if solidcraft_doc::progress::cancelled() {
         return Ok(None);
     }
-    if plan.token != preview || !plan.fits(s) {
+    if plan.token != preview || !plan.fits(s, given) {
         return Ok(Some(Err(plan)));
     }
-    Ok(Some(Ok(without_drive(s, |s| walk(s, plan.files)))))
+    let edits = plan.edits;
+    Ok(Some(Ok(without_drive(s, |s| walk(s, plan.files, edits)))))
 }
 
 /// Save each `ready` file, every file before the files that record it, then put in this design, for each of its placements of a saved
 /// file, that file's bodies as it is saved and the record of its bytes. Cancel is asked for before each file after the first; a save
 /// already begun asks for itself. A file that is not saved stops the files that record it ([`stop_recorders`]); a file not saved that
-/// records one that was says so. The rows keep their order.
-fn walk(s: &mut Session, files: Vec<(WriteFileRow, Option<Save>)>) -> Vec<WriteFileRow> {
+/// records one that was says so. A `ready` tab's design, prepared at its values, is handed to the caller to adopt in its tab
+/// ([`Session::take_link_value_edits`]): it is not saved. The rows keep their order.
+fn walk(s: &mut Session, files: Vec<(WriteFileRow, Option<Save>)>, mut edits: BTreeMap<String, TabEdit>) -> Vec<WriteFileRow> {
     let cancelled = solidcraft_doc::progress::cancelled;
     let (mut rows, mut saves): (Vec<WriteFileRow>, Vec<Option<Save>>) = files.into_iter().unzip();
     let (mut begun, mut held) = (false, Vec::new());
@@ -1615,10 +1971,25 @@ fn walk(s: &mut Session, files: Vec<(WriteFileRow, Option<Save>)>) -> Vec<WriteF
         if rows[at].state != WriteState::Ready {
             continue;
         }
+        if rows[at].tab {
+            let Some(edit) = edits.remove(&rows[at].path) else {
+                (rows[at].state, rows[at].detail) = (WriteState::Failed, Some("its prepared design was not kept for its tab".to_owned()));
+                continue;
+            };
+            cancel_before(at + 1);
+            if std::mem::replace(&mut begun, true) && cancelled() {
+                rows[at].state = WriteState::Cancelled;
+            } else {
+                s.link_value_edits.push(edit);
+                rows[at].state = WriteState::ChangedInTab;
+            }
+            continue;
+        }
         let Some(mut save) = saves[at].take() else { continue };
         cancel_before(at + 1);
         let stopped = std::mem::replace(&mut begun, true) && cancelled();
-        let saved = (!stopped).then(|| match failed_save(&save.file) {
+        let kept = || backup_kept(&solidcraft_io::backup_path(Path::new(&save.file))).map(EngineError::Other);
+        let saved = (!stopped).then(|| match failed_save(&save.file).or_else(kept) {
             Some(e) => Err(e),
             None => file::save_prepared(&mut save.session, &save.file, save.container, save.encoded),
         });
@@ -1711,6 +2082,8 @@ thread_local! {
     pub(super) static REFUSE: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
     /// Tests: the save of the file of this name fails.
     pub(super) static FAIL_SAVE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Tests: the lookup of a backup's directory entry fails.
+    pub(super) static FAIL_LOOKUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: Cancel comes as the disk is asked for the file of this number; the files asked for.
     pub(super) static ASKED: std::cell::RefCell<(Option<usize>, Vec<PathBuf>)> = const { std::cell::RefCell::new((None, Vec::new())) };
 }
@@ -1776,11 +2149,12 @@ fn cancelled() -> Result<Value> {
 impl Session {
     /// The reply of a dry run of `component.write_link_values` with the parameters `p`, as `caller` would get it, which changes nothing
     /// here, and its plan to offer to the write; none when it was cancelled.
-    pub fn preview_link_values(&self, caller: &Caller, p: &Value) -> Result<(Value, Option<Plan>)> {
-        caller.run(|| self.preview_here(p))
+    /// `tabs`: the designs open in other tabs, which it reads there and would write there; a design open in a tab not given is left out.
+    pub fn preview_link_values(&self, caller: &Caller, p: &Value, tabs: &[TabSnapshot]) -> Result<(Value, Option<Plan>)> {
+        caller.run(|| self.preview_here(p, tabs))
     }
 
-    fn preview_here(&self, p: &Value) -> Result<(Value, Option<Plan>)> {
+    fn preview_here(&self, p: &Value, tabs: &[TabSnapshot]) -> Result<(Value, Option<Plan>)> {
         let spec = crate::find_command(CMD).ok_or_else(|| EngineError::UnknownCommand(CMD.into()))?;
         let mut p = p.as_object().cloned().unwrap_or_default();
         p.insert("dry_run".into(), true.into());
@@ -1789,7 +2163,7 @@ impl Session {
         let mut plan = None;
         let dry_run = || {
             refuse_browser()?;
-            plan = prepare_plan(self, &Request::read(self, &p, false)?)?;
+            plan = prepare_plan(self, &Request::read(self, &p, false)?, tabs)?;
             plan.as_ref().map_or_else(cancelled, |plan| answer(Some(plan.token.clone()), false, plan.rows(), None))
         };
         let scope = crate::crash::Scope::enter();
@@ -1800,9 +2174,16 @@ impl Session {
         Ok((reply, plan))
     }
 
-    /// Let the next write of the preview `plan` was made for ([`Session::preview_link_values`]) use it.
-    pub fn offer_link_values(&mut self, plan: Plan) {
-        self.offered_link_values = Some(Box::new(plan));
+    /// Let the next write of the preview `plan` was made for ([`Session::preview_link_values`]) use it, with the designs open in other
+    /// tabs as they are now (`tabs`), which it writes there: only the next write gets them.
+    pub fn offer_link_values(&mut self, plan: Option<Plan>, tabs: Vec<TabSnapshot>) {
+        self.offered_link_values = plan.map(Box::new);
+        self.offered_link_value_tabs = tabs;
+    }
+
+    /// The tabs' designs the last write set values in, each for its tab to adopt ([`adopt_link_values`]).
+    pub fn take_link_value_edits(&mut self) -> Vec<TabEdit> {
+        std::mem::take(&mut self.link_value_edits)
     }
 
     /// Whether a plan is offered.
@@ -1813,12 +2194,15 @@ impl Session {
     /// Nothing is offered any more.
     pub fn withdraw_link_values(&mut self) {
         self.offered_link_values = None;
+        self.offered_link_value_tabs = Vec::new();
     }
 }
 
 /// `component.write_link_values`.
 pub(super) fn write_values(s: &mut Session, p: &Value) -> Result<Value> {
     let offered = s.offered_link_values.take();
+    let given = std::mem::take(&mut s.offered_link_value_tabs);
+    s.link_value_edits.clear();
     refuse_browser()?;
     let dry_run = p.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
     let preview = p.get("preview").and_then(Value::as_str);
@@ -1827,22 +2211,29 @@ pub(super) fn write_values(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let request = Request::read(s, p, !dry_run)?;
     let usable = |plan: &Plan| {
-        !dry_run && preview == Some(plan.token.as_str()) && plan.request == request.given && plan.choices == request.choices && plan.is_current(s)
+        !dry_run
+            && preview == Some(plan.token.as_str())
+            && plan.request == request.given
+            && plan.choices == request.choices
+            && plan.is_current(s, &given)
     };
     let offered = offered.filter(|plan| usable(plan)).map(|plan| *plan);
+    // A tab's edit is made from the tab as it is now: an offered plan's tabs are prepared again, and one that comes out otherwise sends the
+    // write back to prepare everything again.
+    let offered = offered.and_then(|mut plan| fresh_tabs(s, &mut plan, &given).then_some(plan));
     let plan = match offered {
         Some(plan) => Some(plan),
-        None => prepare_plan(s, &request)?,
+        None => prepare_plan(s, &request, &given)?,
     };
     let Some(mut plan) = plan else { return cancelled() };
     let mut reason = None;
     if let Some(preview) = preview.filter(|_| !dry_run) {
         let token = plan.token.clone();
-        plan = match publish(s, plan, preview)? {
+        plan = match publish(s, plan, preview, &given)? {
             None => return cancelled(),
             Some(Ok(rows)) => return answer(Some(token), true, rows, None),
-            Some(Err(plan)) if plan.fits(s) => plan,
-            Some(Err(_)) => match prepare_plan(s, &request)? {
+            Some(Err(plan)) if plan.fits(s, &given) => plan,
+            Some(Err(_)) => match prepare_plan(s, &request, &given)? {
                 Some(plan) => plan,
                 None => return cancelled(),
             },

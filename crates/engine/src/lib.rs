@@ -144,6 +144,7 @@ pub use cmd::sketch_join_target;
 pub use cmd::sketch_selection;
 pub use cmd::standard_view;
 pub use cmd::use_import_cache_dir;
+pub use cmd::{LinkValuesEdit, LinkValuesTab, adopt_link_values};
 pub use cmd::{use_step_import_store, wait_for_kept_designs};
 pub use edit_start::EditStart;
 pub use edit_start::RefreshedSketchModel;
@@ -1983,6 +1984,10 @@ pub struct Session {
     pub open_designs: OpenDesigns,
     /// What the next write of link values may use, when it is its preview's ([`Session::offer_link_values`]). Never a copy's.
     pub(crate) offered_link_values: Option<Box<LinkValuesPlan>>,
+    /// The designs in other tabs that write may set values in, with the plan. Never a copy's.
+    pub(crate) offered_link_value_tabs: Vec<LinkValuesTab>,
+    /// What the last write of link values set in designs open in other tabs, for the window to adopt there.
+    pub(crate) link_value_edits: Vec<LinkValuesEdit>,
     sketch_finish_events: std::collections::VecDeque<SketchFinishEvent>,
     /// The bill of materials views the running command numbered on purpose (a renumber, an item set):
     /// a drawing step's undo puts them back even when they had no numbers before
@@ -3600,6 +3605,8 @@ impl Session {
             view_context: ViewContext::default(),
             open_designs: Default::default(),
             offered_link_values: None,
+            offered_link_value_tabs: Vec::new(),
+            link_value_edits: Vec::new(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
@@ -8200,6 +8207,11 @@ impl Session {
         }
     }
 
+    /// Whether a checkpoint is open: something under way may still restore it, or group the steps after it.
+    pub fn has_checkpoints(&self) -> bool {
+        !self.checkpoints.is_empty()
+    }
+
     /// Remember the design, editing sessions, open drawing, pending positions, undo history and
     /// section; returns the checkpoint's id.
     pub fn checkpoint(&mut self) -> u64 {
@@ -8501,6 +8513,8 @@ impl Session {
             view_context: self.view_context.clone(),
             open_designs: OpenDesigns { copy: true, ..self.open_designs.clone() },
             offered_link_values: None,
+            offered_link_value_tabs: Vec::new(),
+            link_value_edits: Vec::new(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
@@ -8819,6 +8833,8 @@ impl Session {
             view_context: ViewContext::default(),
             open_designs: OpenDesigns { copy: true, ..self.open_designs.clone() },
             offered_link_values: None,
+            offered_link_value_tabs: Vec::new(),
+            link_value_edits: Vec::new(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,

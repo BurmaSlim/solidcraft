@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Caller, FileFacts, PlacementFacts, Plan, Prepared, Request, decide, prepare, publish};
+use super::{Caller, FileFacts, PlacementFacts, Plan, Prepared, Request, TAB_CHANGED, TabSnapshot, adopt_link_values, decide, prepare, publish};
 use crate::Session;
 use crate::schema::component_write_values::{WriteReason, WriteState};
 
@@ -249,7 +249,8 @@ fn every_file_and_its_reasons_decide_as_the_issues_list_says() {
 /// One arrangement of files below a master, for the write set: file `i` is linked by the master when `master` has bit `i`, by file `j`
 /// (`j < i`) when `links` has bit `4 * j + i`; every link records its file. `values`: the files a link passes a value to write. `stops`:
 /// the files given a reason of their own; `early`: those whose reason comes before `owner_not_written` in the order (`signed`), the
-/// others' after it (`not_chosen`).
+/// others' after it (`not_chosen`). `tabs`: the files open in a tab the call was given, written there: no file records a tab, and a file on
+/// disk a tab records is left out (`owner_in_tab`, just before `owner_not_written`).
 #[derive(Clone, Copy, Debug)]
 struct Arrangement {
     n: usize,
@@ -258,6 +259,7 @@ struct Arrangement {
     values: u32,
     stops: u32,
     early: u32,
+    tabs: u32,
 }
 
 impl Arrangement {
@@ -275,6 +277,30 @@ impl Arrangement {
 
     fn writes(&self, i: usize) -> bool {
         self.values & (1 << i) != 0
+    }
+
+    fn tab(&self, i: usize) -> bool {
+        self.tabs & (1 << i) != 0
+    }
+
+    /// The files that record `i`: none for a tab.
+    fn recording(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.recorders(i).filter(move |_| !self.tab(i))
+    }
+
+    /// The files `by` records: none open in a tab.
+    fn recorded(&self, by: usize) -> impl Iterator<Item = usize> + '_ {
+        self.records(by).filter(|&i| !self.tab(i))
+    }
+
+    /// A file on disk that a tab records.
+    fn below_tab(&self, i: usize) -> bool {
+        !self.tab(i) && self.recorders(i).any(|by| self.tab(by))
+    }
+
+    /// Stopped by a reason of its own, or below a tab.
+    fn stopped(&self, i: usize) -> bool {
+        self.stops & (1 << i) != 0 || self.below_tab(i)
     }
 
     /// Every file is reached from the master.
@@ -303,6 +329,7 @@ impl Arrangement {
                 let mut f = FileFacts {
                     path: format!("f{i}.sc"),
                     placements,
+                    tab: self.tab(i),
                     chosen: true,
                     own: BTreeMap::from([("h".to_string(), "5 mm".to_string())]),
                     writable: ["h".to_string()].into(),
@@ -325,10 +352,10 @@ impl Arrangement {
     /// The largest set of files, found by trying every subset, in which each file has no reason of its own (except those `freed`), has
     /// something to write (a value, or a file it records in the set), and has every file that records it in the set.
     fn largest(&self, freed: u32) -> u32 {
-        let stopped = |i: usize| self.stops & (1 << i) != 0 && freed & (1 << i) == 0;
+        let stopped = |i: usize| self.stopped(i) && freed & (1 << i) == 0;
         let meets = |set: u32| {
             (0..self.n).filter(|i| set & (1 << i) != 0).all(|i| {
-                !stopped(i) && (self.writes(i) || self.records(i).any(|c| set & (1 << c) != 0)) && self.recorders(i).all(|r| set & (1 << r) != 0)
+                !stopped(i) && (self.writes(i) || self.recorded(i).any(|c| set & (1 << c) != 0)) && self.recording(i).all(|r| set & (1 << r) != 0)
             })
         };
         (0..1u32 << self.n).filter(|&set| meets(set)).max_by_key(|set| set.count_ones()).unwrap_or(0)
@@ -338,17 +365,17 @@ impl Arrangement {
     /// aside, it would be written. Only a reason later than `owner_not_written` is set aside on `i` itself.
     fn by_owner(&self, i: usize) -> bool {
         let set = self.largest(0);
-        let early = self.stops & self.early & (1 << i) != 0;
-        let blocked = |r: usize| self.stops & (1 << r) != 0 || self.by_owner(r);
+        let early = self.stops & self.early & (1 << i) != 0 || self.below_tab(i);
+        let blocked = |r: usize| self.stopped(r) || self.by_owner(r);
         let mut above = 0u32;
         let mut todo = vec![i];
         while let Some(at) = todo.pop() {
-            for r in self.recorders(at) {
+            for r in self.recording(at) {
                 above |= 1 << r;
                 todo.push(r);
             }
         }
-        set & (1 << i) == 0 && !early && self.recorders(i).any(blocked) && self.largest(above | (1 << i)) & (1 << i) != 0
+        set & (1 << i) == 0 && !early && self.recording(i).any(blocked) && self.largest(above | (1 << i)) & (1 << i) != 0
     }
 
     /// Each file's row, as the rule has it: written in the set; else its reason before `owner_not_written`, else that, else its later
@@ -357,7 +384,7 @@ impl Arrangement {
         let set = self.largest(0);
         let mut row = self.values;
         for _ in 0..self.n {
-            row |= (0..self.n).filter(|&i| self.records(i).any(|c| row & (1 << c) != 0)).fold(0, |r, i| r | (1 << i));
+            row |= (0..self.n).filter(|&i| self.recorded(i).any(|c| row & (1 << c) != 0)).fold(0, |r, i| r | (1 << i));
         }
         (0..self.n)
             .filter(|i| row & (1 << i) != 0)
@@ -366,6 +393,7 @@ impl Arrangement {
                 let (state, reason) = match stop {
                     _ if set & (1 << i) != 0 => (WriteState::Ready, None),
                     Some(true) => (WriteState::LeftOut, Some(WriteReason::Signed)),
+                    _ if self.below_tab(i) => (WriteState::LeftOut, Some(WriteReason::OwnerInTab)),
                     _ if self.by_owner(i) => (WriteState::LeftOut, Some(WriteReason::OwnerNotWritten)),
                     Some(false) => (WriteState::LeftOut, Some(WriteReason::NotChosen)),
                     None => (WriteState::Unchanged, None),
@@ -378,8 +406,9 @@ impl Arrangement {
 
 /// The write set and each file's row, over every arrangement of up to four files below the master (each may link any later one, so
 /// shared files and four levels are in), no file, each file and each two files given a reason of their own, one that comes before
-/// `owner_not_written` or one that comes after it, each file with and without a value to write. The rows are worked out here another way: the set by trying every
-/// subset. A file left out because of a file that records it names a stopped one; the reasons keep the order the issue gives.
+/// `owner_not_written` or one that comes after it, each file with and without a value to write, and open in a tab or not (every set of
+/// tabs up to three files, at most two of four). The rows are worked out here another way: the set by trying every subset. A file left
+/// out because of a file that records it names a stopped one, or the tab; the reasons keep the order the issue gives.
 #[test]
 fn the_write_set_is_the_largest_and_each_file_says_its_first_cause() {
     use WriteReason::*;
@@ -392,6 +421,7 @@ fn the_write_set_is_the_largest_and_each_file_says_its_first_cause() {
         Signed,
         OpenInTab,
         Configuration,
+        OwnerInTab,
         OwnerNotWritten,
         Conflict,
         NotChosen,
@@ -408,8 +438,10 @@ fn the_write_set_is_the_largest_and_each_file_says_its_first_cause() {
             for master in 1..1u32 << n {
                 let stops = (0..1u32 << n).filter(|s| s.count_ones() <= 2);
                 let kinds = stops.flat_map(|stops| (0..1u32 << n).filter(move |e| e & !stops == 0).map(move |early| (stops, early)));
-                for ((stops, early), values) in kinds.flat_map(|kind| (0..1u32 << n).map(move |values| (kind, values))) {
-                    let a = Arrangement { n, master, links, values, stops, early };
+                let tab_sets = (0..1u32 << n).filter(|tabs| n < 4 || tabs.count_ones() <= 2);
+                let kinds = kinds.flat_map(|kind| (0..1u32 << n).map(move |values| (kind, values)));
+                for (((stops, early), values), tabs) in kinds.flat_map(|kind| tab_sets.clone().map(move |tabs| (kind, tabs))) {
+                    let a = Arrangement { n, master, links, values, stops, early, tabs };
                     if !a.reached() {
                         continue;
                     }
@@ -425,14 +457,19 @@ fn the_write_set_is_the_largest_and_each_file_says_its_first_cause() {
                         let i: usize = r.path[1..2].parse().unwrap();
                         let set = a.largest(0);
                         let expected: Vec<String> =
-                            a.records(i).filter(|c| set & (1 << c) != 0 && r.state == WriteState::Ready).map(|c| format!("f{c}.sc")).collect();
-                        assert_eq!(records, expected, "{a:?} {r:?}");
+                            a.recorded(i).filter(|c| set & (1 << c) != 0 && r.state == WriteState::Ready).map(|c| format!("f{c}.sc")).collect();
+                        let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+                        assert_eq!((records, r.tab), (expected, a.tab(i)), "{a:?} {r:?}");
+                        let named = r.detail.as_deref().unwrap_or_default();
                         if r.reason == Some(OwnerNotWritten) {
-                            let named = r.detail.as_deref().unwrap_or_default();
                             assert!(
-                                a.recorders(i).any(|o| named.starts_with(&format!("`f{o}.sc`, which links it, is not written: "))),
+                                a.recording(i).any(|o| named.starts_with(&format!("`f{o}.sc`, which links it, is not written: "))),
                                 "{a:?} {r:?}"
                             );
+                        }
+                        if r.reason == Some(OwnerInTab) {
+                            let tab = a.recorders(i).find(|&o| a.tab(o)).unwrap();
+                            assert_eq!(named, format!("`f{tab}.sc`, which links it, is open in a tab: write values from that tab"), "{a:?}");
                         }
                     }
                     // Each file that links another comes before it.
@@ -445,7 +482,14 @@ fn the_write_set_is_the_largest_and_each_file_says_its_first_cause() {
         }
     }
     assert!(cases > 150_000, "{cases}");
-    let outcomes = ["Ready None", "Unchanged None", "LeftOut Some(Signed)", "LeftOut Some(OwnerNotWritten)", "LeftOut Some(NotChosen)"];
+    let outcomes = [
+        "Ready None",
+        "Unchanged None",
+        "LeftOut Some(Signed)",
+        "LeftOut Some(OwnerInTab)",
+        "LeftOut Some(OwnerNotWritten)",
+        "LeftOut Some(NotChosen)",
+    ];
     assert_eq!(seen, outcomes.map(String::from).into(), "every outcome is met");
 }
 
@@ -540,9 +584,9 @@ fn planned(s: &Session, p: &Value) -> Plan {
     let mut copy = s.scratch();
     copy.path.clone_from(&s.path);
     let (asked, caller) = (p.clone(), Caller::current());
-    let (reply, plan) = std::thread::spawn(move || copy.preview_link_values(&caller, &asked)).join().unwrap().unwrap();
+    let (reply, plan) = std::thread::spawn(move || copy.preview_link_values(&caller, &asked, &[])).join().unwrap().unwrap();
     let plan = plan.unwrap();
-    assert!(reply["preview"] == plan.token && plan.is_current(s), "made on a copy, it fits the design: {reply}");
+    assert!(reply["preview"] == plan.token && plan.is_current(s, &[]), "made on a copy, it fits the design: {reply}");
     plan
 }
 
@@ -567,7 +611,7 @@ fn shown(s: &mut Session, offered: bool) -> Value {
     if offered {
         let plan = planned(s, &json!({}));
         assert_eq!(shown["preview"], plan.token, "the dry run's token");
-        s.offer_link_values(plan);
+        s.offer_link_values(Some(plan), Vec::new());
     }
     shown
 }
@@ -599,7 +643,7 @@ fn a_file_its_placements_could_not_build_as_written_is_left_out() {
         run(&mut s, "component.insert_design", json!({"path": part, "name": name, "parameter_expressions": passed}));
     }
     run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
-    std::fs::write(backup(&part), b"old").unwrap();
+    std::fs::copy(&part, backup(&part)).unwrap();
     let before = disk(std::slice::from_ref(&part));
     let done = write(&mut s, json!({}));
     let left = row(&done, "part.sc");
@@ -769,7 +813,7 @@ fn a_generators_placement_asks_nothing() {
     run(&mut o, "component.set_link_parameters", json!({"component": "Door code", "parameters": {"h": "9 mm"}}));
     run(&mut o, "component.metadata.set", json!({"component": comp, "values": {"org.solidcraft.generator": {"id": "rail"}}}));
     run(&mut o, "file.save", json!({"path": owner}));
-    std::fs::write(backup(&owner), b"old").unwrap();
+    std::fs::copy(&owner, backup(&owner)).unwrap();
     let mut s = master(&dir, &[(&door, "Door")], "40 mm");
     run(&mut s, "component.insert_design", json!({"path": owner, "name": "Owner"}));
     let before = disk(&[door.clone(), owner.clone()]);
@@ -797,7 +841,7 @@ fn a_file_saved_only_to_record_a_child_is_checked_as_its_placements_build_it() {
     run(&mut h, "file.save", json!({"path": holder, "linked_bodies": true}));
     let mut s = master(&dir, &[(&child, "Child")], "40 mm");
     run(&mut s, "component.insert_design", json!({"path": holder, "name": "Holder"}));
-    files.iter().for_each(|f| std::fs::write(backup(f), b"old").unwrap());
+    files.iter().for_each(|f| _ = std::fs::copy(f, backup(f)).unwrap());
     let before = disk(&files);
     let done = write(&mut s, json!({}));
     assert!(row(&done, "owner.sc")["detail"].as_str().is_some_and(|d| d.contains("a generator's placement passes it other values")), "{done}");
@@ -843,7 +887,7 @@ fn the_door_opens_on_its_own_at_the_passed_value_and_the_mark_goes() {
     let dir = folder("door");
     let door = dir.join("door.sc");
     save_part(&door, "h", "1 mm", &[]);
-    std::fs::write(backup(&door), b"old").unwrap();
+    std::fs::copy(&door, backup(&door)).unwrap();
     let mut s = master(&dir, &[(&door, "Door")], "40 mm");
     assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["differs"][0]["passed"], "40 mm");
     // Neither the preview nor recording the write rebuilds this design: a sketch finish still to be shown stays so.
@@ -897,7 +941,7 @@ fn a_prepared_write_is_not_made_in_a_design_or_beside_tabs_it_was_not_prepared_f
         let plan = prepare(&s, &request).unwrap();
         let token = plan.token.clone();
         change(&mut s);
-        assert!(publish(&mut s, plan, &token).unwrap().unwrap().is_err(), "{n}");
+        assert!(publish(&mut s, plan, &token, &[]).unwrap().unwrap().is_err(), "{n}");
         assert_eq!(disk(std::slice::from_ref(&door)), before, "{n}");
         s.open_designs.set([]);
         s.path = path;
@@ -908,14 +952,14 @@ fn a_prepared_write_is_not_made_in_a_design_or_beside_tabs_it_was_not_prepared_f
     let plan = prepare(&s, &request).unwrap();
     let token = plan.token.clone();
     copy.replace_design(Session::default());
-    assert!(publish(&mut copy, plan, &token).is_err_and(|e| copied.contains("not from a copy") && e.to_string() == copied), "{copied}");
+    assert!(publish(&mut copy, plan, &token, &[]).is_err_and(|e| copied.contains("not from a copy") && e.to_string() == copied), "{copied}");
     assert_eq!(disk(std::slice::from_ref(&door)), before);
     // The file changed on disk since it was prepared: its save says so, and it is left alone.
     let was = std::fs::read(&door).unwrap();
     let plan = prepare(&s, &request).unwrap();
     let token = plan.token.clone();
     std::fs::write(&door, b"another program's").unwrap();
-    let rows = publish(&mut s, plan, &token).unwrap().unwrap().unwrap_or_else(|_| panic!("it fits"));
+    let rows = publish(&mut s, plan, &token, &[]).unwrap().unwrap().unwrap_or_else(|_| panic!("it fits"));
     assert_eq!((rows[0].state, std::fs::read(&door).unwrap()), (WriteState::Failed, b"another program's".to_vec()));
     std::fs::write(&door, &was).unwrap();
     assert_eq!(states(&write(&mut s, json!({}))), ["saved"]);
@@ -961,7 +1005,7 @@ fn files(dir: &Path, made: &[Made], kind: usize) -> (Session, Vec<PathBuf>) {
             run(&mut part, "component.insert_design", json!({"path": under, "name": "Under", "parameter_expressions": passed}));
         }
         run(&mut part, "file.save", json!({"path": path}));
-        std::fs::write(format!("{}.bak", path.display()), b"an old backup").unwrap();
+        std::fs::copy(&path, backup(&path)).unwrap();
         let passed = if *m == Made::Unchanged { same } else { other };
         let name = format!("P{i}");
         run(&mut s, "component.insert_design", json!({"path": path, "name": name, "parameter_expressions": {"q": passed}}));
@@ -1078,14 +1122,14 @@ fn writing_real_files_ends_each_as_previewed_failed_or_cancelled_and_nothing_on_
                 done
             });
         }
-        // Each ready file's save fails (a folder where its backup goes): it fails alone.
+        // Each ready file's save fails: it fails alone.
         for &t in &ready {
             both_ways(&folder(&format!("gen-{n}-fail-{t}")), plan, n, &|s, paths, offered| {
-                std::fs::remove_file(backup(&paths[t])).unwrap();
-                std::fs::create_dir_all(backup(&paths[t]).join("in the way")).unwrap();
+                super::FAIL_SAVE.with(|f| *f.borrow_mut() = Some(paths[t].file_name().unwrap().to_string_lossy().into_owned()));
                 let before = disk(paths);
                 let seen = shown(s, offered);
                 let done = write_shown(s, json!({}), &seen);
+                super::FAIL_SAVE.with(|f| f.take());
                 let expected: Vec<_> = plan.iter().enumerate().map(|(i, m)| if i == t { "failed" } else { expect(m, "saved") }).collect();
                 assert_eq!(states(&done), expected, "{done}");
                 assert!((0..plan.len()).all(|i| (disk(paths)[i] == before[i]) == (i == t || plan[i] != Made::Ready)), "{plan:?} {t}");
@@ -1139,7 +1183,7 @@ fn an_offered_plan_is_used_only_while_all_it_was_worked_out_from_is_as_it_was() 
     let (_, paths) = files(&dir, &[Made::Ready, Made::Unchanged, Made::Stopped], 0);
     let (master, before) = (dir.join("master.sc"), disk(&paths));
     let call = |s: &mut Session, plan: Plan, p: Value| {
-        s.offer_link_values(plan);
+        s.offer_link_values(Some(plan), Vec::new());
         super::ALTER_PREPARED.with(|a| a.set(true));
         let done = s.execute("component.write_link_values", &p);
         super::ALTER_PREPARED.with(|a| a.set(false));
@@ -1187,7 +1231,7 @@ fn an_offered_plan_is_used_only_while_all_it_was_worked_out_from_is_as_it_was() 
         let plan = planned(&s, &json!({}));
         let token = json!({"preview": plan.token});
         change(&mut s);
-        assert!(!plan.is_current(&s), "{what}");
+        assert!(!plan.is_current(&s, &[]), "{what}");
         let done = call(&mut s, plan, token).unwrap();
         if gone.exists() {
             std::fs::rename(&gone, &paths[2]).unwrap();
@@ -1217,10 +1261,10 @@ fn an_offered_plan_is_used_only_while_all_it_was_worked_out_from_is_as_it_was() 
     assert_eq!(plan.stamps.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), candidates);
     aged(&master, 3);
     super::ASKED.with(|a| a.borrow_mut().1.clear());
-    assert!(plan.is_current(&s));
+    assert!(plan.is_current(&s, &[]));
     assert_eq!(super::ASKED.with(|a| a.borrow().1.len()), candidates.len(), "one question each");
     std::fs::write(dir.join("missing.sc"), b"there now").unwrap();
-    assert!(!plan.is_current(&s), "one that could not be read");
+    assert!(!plan.is_current(&s, &[]), "one that could not be read");
     std::fs::remove_file(dir.join("missing.sc")).unwrap();
     let mut s = opened(&master);
     let asked: [(Value, bool); 6] = [
@@ -1245,15 +1289,15 @@ fn an_offered_plan_is_used_only_while_all_it_was_worked_out_from_is_as_it_was() 
     let plan = planned(&s, &json!({}));
     let token = json!({"preview": plan.token});
     aged(&paths[2], 2);
-    s.offer_link_values(plan);
+    s.offer_link_values(Some(plan), Vec::new());
     assert!(s.scratch().offered_link_values.is_none(), "a copy has none");
     assert_eq!(states(&run(&mut s, "component.write_link_values", token)), ["saved", "unchanged", "left_out"]);
     let plan = planned(&s, &json!({}));
-    s.offer_link_values(plan);
+    s.offer_link_values(Some(plan), Vec::new());
     s.replace_design(Session::default());
     assert!(s.offered_link_values.is_none(), "nor has another design in its place");
     let plan = planned(&opened(&master), &json!({}));
-    s.offer_link_values(plan);
+    s.offer_link_values(Some(plan), Vec::new());
     s.withdraw_link_values();
     assert!(s.offered_link_values.is_none());
     let _ = std::fs::remove_dir_all(dir);
@@ -1279,7 +1323,7 @@ fn a_preview_made_apart_answers_as_the_dry_run() {
         let preview = move || {
             super::BROWSER_STORAGE.with(|b| b.set(hooks.0));
             super::PANIC_PREPARING.with(|p| p.set(hooks.1));
-            solidcraft_doc::progress::watch_nested(progress, || copy.preview_link_values(&caller, &given)).map_err(|e| e.to_string())
+            solidcraft_doc::progress::watch_nested(progress, || copy.preview_link_values(&caller, &given, &[])).map_err(|e| e.to_string())
         };
         let apart = std::thread::spawn(preview).join().unwrap();
         let ran = s.execute("component.write_link_values", &asked).map_err(|e| e.to_string());
@@ -1657,7 +1701,7 @@ fn names_are_one_files_names_and_a_name_through_a_symbolic_link_is_not_written()
     // Its backup, by a name through the symbolic link: a file there is, one that is gone, and one the backup is a symbolic link to.
     for made in 0..3 {
         match made {
-            0 => std::fs::write(backup(&far), b"old").unwrap(),
+            0 => _ = std::fs::copy(&far, backup(&far)).unwrap(),
             1 => std::fs::remove_file(backup(&far)).unwrap(),
             _ => symlink(parts.join("subdir/c.sc"), backup(&far)).unwrap(),
         }
@@ -1704,7 +1748,7 @@ fn names_are_one_files_names_and_a_name_through_a_symbolic_link_is_not_written()
     assert_eq!(row(&preview(&mut s, json!({"files": [refused]})), "door.sc")["reason"], "not_chosen");
     let at = *s.doc.links.iter().find(|(_, l)| l.path.ends_with("c.sc")).unwrap().0;
     // Nor is it the door's backup that such a spelling names.
-    std::fs::write(backup(&far), b"old").unwrap();
+    std::fs::copy(&far, backup(&far)).unwrap();
     s.doc_mut().links.get_mut(&at).unwrap().path = format!("/{}", backup(&far).display());
     assert_eq!(row(&preview(&mut s, json!({})), "door.sc")["state"], "ready");
     s.doc_mut().links.get_mut(&at).unwrap().path = refused.clone();
@@ -1895,7 +1939,7 @@ fn ends(s: &Session) -> Value {
     copy.path.clone_from(&s.path);
     let (tx, rx) = std::sync::mpsc::channel();
     let caller = Caller::current();
-    std::thread::spawn(move || tx.send(copy.preview_link_values(&caller, &json!({})).map(|(reply, _)| reply).map_err(|e| e.to_string())));
+    std::thread::spawn(move || tx.send(copy.preview_link_values(&caller, &json!({}), &[]).map(|(reply, _)| reply).map_err(|e| e.to_string())));
     rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the preview ended").unwrap()
 }
 
@@ -2860,7 +2904,7 @@ fn one_file_is_one_node_whatever_refuses_a_name_of_it() {
         let caller = Caller::current();
         std::thread::spawn(move || {
             super::REFUSE.with(|r| *r.borrow_mut() = Some(("a.sc".into(), "p.sc".into())));
-            tx.send(copy.preview_link_values(&caller, &json!({})).map(|(reply, _)| reply).map_err(|e| e.to_string()))
+            tx.send(copy.preview_link_values(&caller, &json!({}), &[]).map(|(reply, _)| reply).map_err(|e| e.to_string()))
         });
         let reply = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the preview ended").unwrap();
         let rows: Vec<&str> = reply["files"].as_array().unwrap().iter().filter_map(|r| r["path"].as_str()).filter(|f| f.ends_with("p.sc")).collect();
@@ -3147,7 +3191,7 @@ fn a_value_its_link_inside_would_pass_past_a_limit_leaves_the_file_out() {
     run(&mut d, "config.rule", json!({"rule": drive}));
     run(&mut d, "file.save", json!({}));
     record_now(&mut s, &driven);
-    std::fs::write(backup(&driven), b"old").unwrap();
+    std::fs::copy(&driven, backup(&driven)).unwrap();
     let before = disk(std::slice::from_ref(&driven));
     let done = write(&mut s, json!({}));
     assert!(row(&done, "driven.sc")["detail"].as_str().is_some_and(|d| d.ends_with("rule `Mid drive` changes it")), "{done}");
@@ -3753,4 +3797,391 @@ fn a_file_written_by_choice_is_built_by_every_placement_on_every_side() {
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// The tabs given to a call, as the window takes them: `busy` ones the window is changing.
+fn tabs_of(tabs: &[(&Session, bool)]) -> Vec<TabSnapshot> {
+    tabs.iter().map(|(tab, busy)| TabSnapshot::of(tab, *busy).unwrap()).collect()
+}
+
+/// A preview of `s` with `tabs` given.
+fn tab_preview(s: &mut Session, mut p: Value, tabs: &[(&Session, bool)]) -> Value {
+    s.offer_link_values(None, tabs_of(tabs));
+    p["dry_run"] = json!(true);
+    run(s, "component.write_link_values", p)
+}
+
+/// The write of `shown` with `tabs` given as they are now, each edit adopted in its tab as the window adopts it.
+fn tab_write(s: &mut Session, p: Value, shown: &Value, tabs: &mut [&mut Session]) -> Value {
+    s.offer_link_values(None, tabs.iter().map(|tab| TabSnapshot::of(tab, false).unwrap()).collect());
+    let mut reply = write_shown(s, p, shown);
+    for edit in s.take_link_value_edits() {
+        let tab = tabs.iter_mut().find(|tab| tab.uid == edit.uid()).map(|tab| (&mut **tab, false));
+        adopt_link_values(edit, tab, &mut reply);
+    }
+    reply
+}
+
+fn own(s: &Session, name: &str) -> String {
+    s.doc.own_parameter_values().get(name).cloned().unwrap_or_default()
+}
+
+/// A design open in a tab, with an unsaved edit of its own, gets its values there as one undo step: its file and its backup keep their
+/// bytes, and the edit stays, after Undo too. A file on disk the tab records is left out naming it; its sibling below this design is
+/// written. A call that gives no tab, as one from elsewhere, leaves the file out as before.
+#[test]
+fn a_tab_gets_its_values_there_as_one_undo_step_and_its_file_stays() {
+    let dir = folder("tab-values");
+    let (door, knob, shelf) = (dir.join("door.sc"), dir.join("knob.sc"), dir.join("shelf.sc"));
+    save_part(&knob, "h", "5 mm", &[]);
+    save_part(&shelf, "h", "5 mm", &[]);
+    linking(&door, "5 mm", &knob, true);
+    let mut s = master(&dir, &[(&door, "Door"), (&shelf, "Shelf")], "9 mm");
+    let mut tab = opened(&door);
+    run(&mut tab, "parameters.add", json!({"name": "extra", "expression": "2 mm"}));
+    s.open_designs.set([door.display().to_string()]);
+    std::fs::copy(&door, backup(&door)).unwrap();
+    let before = disk(&[door.clone(), knob.clone()]);
+    assert_eq!(row(&preview(&mut s, json!({})), "door.sc")["reason"], "open_in_tab");
+    let shown = tab_preview(&mut s, json!({}), &[(&tab, false)]);
+    let (d, k) = (row(&shown, "door.sc"), row(&shown, "knob.sc"));
+    assert_eq!((&d["state"], &d["tab"], &d["changes"][0]["new"]), (&json!("ready"), &json!(true), &json!("9 mm")), "{shown}");
+    let said = "`door.sc`, which links it, is open in a tab: write values from that tab";
+    assert_eq!((&k["reason"], k["detail"].as_str()), (&json!("owner_in_tab"), Some(said)), "{shown}");
+    let undo = tab.undo.len();
+    let done = tab_write(&mut s, json!({}), &shown, &mut [&mut tab]);
+    let d = row(&done, "door.sc");
+    assert_eq!((&d["state"], d.get("backup"), d.get("records")), (&json!("changed_in_tab"), None, None), "{done}");
+    assert_eq!((&done["committed"], &row(&done, "shelf.sc")["state"]), (&json!(true), &json!("saved")), "{done}");
+    assert_eq!(disk(&[door.clone(), knob.clone()]), before, "the tab's file, its backup and the file below keep their bytes");
+    assert_eq!((own(&tab, "h"), own(&tab, "extra"), tab.undo.len(), tab.is_dirty()), ("9 mm".into(), "2 mm".into(), undo + 1, true));
+    run(&mut tab, "edit.undo", json!({}));
+    assert_eq!((own(&tab, "h"), own(&tab, "extra")), ("5 mm".into(), "2 mm".into()), "Undo gives back the values and keeps the edit");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tab changed between the preview and the write, and one closed and opened again: nothing is written or adopted, and the reply is the
+/// new preview. A tab changed after the write and before its adoption is `failed` alone; the files are saved as planned. An edit no one
+/// took is gone with the next call.
+#[test]
+fn a_tab_is_written_only_as_it_was_previewed() {
+    for case in ["edited", "opened again", "changed before adoption"] {
+        let dir = folder(&format!("tab-{}", case.replace(' ', "-")));
+        let (door, shelf) = (dir.join("door.sc"), dir.join("shelf.sc"));
+        save_part(&door, "h", "5 mm", &[]);
+        save_part(&shelf, "h", "5 mm", &[]);
+        let mut s = master(&dir, &[(&door, "Door"), (&shelf, "Shelf")], "9 mm");
+        let mut tab = opened(&door);
+        s.open_designs.set([door.display().to_string()]);
+        let shown = tab_preview(&mut s, json!({}), &[(&tab, false)]);
+        let before = disk(&[door.clone(), shelf.clone()]);
+        match case {
+            "edited" => {
+                run(&mut tab, "parameters.add", json!({"name": "late", "expression": "1 mm"}));
+            }
+            "opened again" => tab = opened(&door),
+            _ => {
+                s.offer_link_values(None, tabs_of(&[(&tab, false)]));
+                let mut done = write_shown(&mut s, json!({}), &shown);
+                run(&mut tab, "parameters.add", json!({"name": "late", "expression": "1 mm"}));
+                for edit in s.take_link_value_edits() {
+                    adopt_link_values(edit, Some((&mut tab, false)), &mut done);
+                }
+                assert_eq!((&row(&done, "door.sc")["state"], row(&done, "door.sc")["detail"].as_str()), (&json!("failed"), Some(TAB_CHANGED)));
+                assert_eq!((&row(&done, "shelf.sc")["state"], own(&tab, "h"), own(&tab, "late")), (&json!("saved"), "5 mm".into(), "1 mm".into()));
+                // An edit the window did not take is not handed to a later call.
+                let again = tab_preview(&mut s, json!({}), &[(&tab, false)]);
+                s.offer_link_values(None, tabs_of(&[(&tab, false)]));
+                assert_eq!(row(&write_shown(&mut s, json!({}), &again), "door.sc")["state"], "changed_in_tab");
+                tab_preview(&mut s, json!({}), &[]);
+                assert!(s.take_link_value_edits().is_empty(), "{case}");
+                let _ = std::fs::remove_dir_all(dir);
+                continue;
+            }
+        }
+        let done = tab_write(&mut s, json!({}), &shown, &mut [&mut tab]);
+        assert!(done["committed"] == false && done["preview"] != shown["preview"], "{case}: {done}");
+        assert_eq!((disk(&[door.clone(), shelf.clone()]), own(&tab, "h")), (before, "5 mm".into()), "{case}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A tab is read from its tab: an unsaved relink there is what the preview follows. Two tabs of one file, each linking another file, are
+/// refused, and every file either records is left out naming a tab, also where this design links it itself. A tab that can't be written
+/// says why: moves not yet captured, opened read-only, being changed there.
+#[test]
+fn a_tab_is_read_as_it_is_and_one_that_cant_be_written_says_why() {
+    let dir = folder("tab-read");
+    let (door, knob, other) = (dir.join("door.sc"), dir.join("knob.sc"), dir.join("other.sc"));
+    save_part(&knob, "h", "5 mm", &[]);
+    save_part(&other, "h", "5 mm", &[]);
+    linking(&door, "5 mm", &knob, true);
+    let mut s = master(&dir, &[(&door, "Door"), (&knob, "Knob"), (&other, "Other")], "9 mm");
+    s.open_designs.set([door.display().to_string()]);
+    let mut relinked = opened(&door);
+    run(&mut relinked, "component.relink", json!({"component": "Inner", "path": other}));
+    let shown = tab_preview(&mut s, json!({}), &[(&relinked, false)]);
+    let placed = |file: &str| row(&shown, file)["placements"].as_array().unwrap().iter().any(|p| p.get("in").is_some());
+    assert!(placed("other.sc") && !placed("knob.sc"), "the relinked file is the tab's: {shown}");
+    assert_eq!((&row(&shown, "other.sc")["reason"], &row(&shown, "knob.sc")["state"]), (&json!("owner_in_tab"), &json!("ready")), "{shown}");
+    let plain = opened(&door);
+    let twice = tab_preview(&mut s, json!({}), &[(&relinked, false), (&plain, false)]);
+    assert_eq!(row(&twice, "door.sc")["detail"], "open in two tabs: close one", "{twice}");
+    assert_eq!([&row(&twice, "knob.sc")["reason"], &row(&twice, "other.sc")["reason"]], [&json!("owner_in_tab"); 2], "{twice}");
+    for (case, said) in [
+        ("moves", "its tab has moves not yet captured: finish them first"),
+        ("read-only", "open read-only in a tab: Save As there first"),
+        ("busy", "being changed in its tab, or not in Model: finish there and switch it to Model first"),
+        ("a mode", "being changed in its tab, or not in Model: finish there and switch it to Model first"),
+        ("a checkpoint", "being changed in its tab, or not in Model: finish there and switch it to Model first"),
+    ] {
+        let mut tab = opened(&door);
+        match case {
+            "a mode" => tab.begin_mode(crate::cmd::mode::Mode::Assemble, None),
+            "a checkpoint" => {
+                tab.checkpoint();
+            }
+            "moves" => {
+                tab.pending_moves.insert(1, solidcraft_doc::IDENTITY);
+            }
+            "read-only" => tab.read_only = true,
+            _ => {}
+        }
+        let shown = tab_preview(&mut s, json!({}), &[(&tab, case == "busy")]);
+        assert_eq!((&row(&shown, "door.sc")["reason"], &row(&shown, "door.sc")["detail"]), (&json!("open_in_tab"), &json!(said)), "{case}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tab whose design, prepared, a placement builds otherwise than it would be written (the part's limit, crossed by an unsaved edit in
+/// the tab), and one that does not rebuild at its values (an unsaved box as high as `9 mm - h`): left out, naming the rule or the feature.
+#[test]
+fn a_tab_that_would_not_build_at_its_values_is_left_out() {
+    let dir = folder("tab-build");
+    let (limited, plain) = (dir.join("limited.sc"), dir.join("plain.sc"));
+    let mut p = save_part(&limited, "h", "10 mm", &[("w", "3 mm", "mm")]);
+    let limit = json!({"type": "parameter_range", "parameter": "w", "minimum": "0 mm", "maximum": "h"});
+    run(&mut p, "config.configure", json!({"params": ["w"]}));
+    run(&mut p, "config.rule", json!({"rule": {"id": "limit", "name": "Width limit", "condition": {"type": "always"}, "effect": limit}}));
+    run(&mut p, "file.save", json!({"path": limited}));
+    save_part(&plain, "h", "5 mm", &[]);
+    for (part, passed, said) in [(&limited, json!({"w": "8 mm"}), "Width limit"), (&plain, json!({"h": "9 mm"}), "feature Box2 fails")] {
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": part, "name": "Part", "parameter_expressions": passed}));
+        run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+        s.open_designs.set([part.display().to_string()]);
+        let mut tab = opened(part);
+        match said {
+            "Width limit" => drop(run(&mut tab, "parameters.change", json!({"changes": {"h": "6 mm"}}))),
+            _ => {
+                run(&mut tab, "parameters.add", json!({"name": "d", "expression": "9 mm - h"}));
+                run(&mut tab, "solid.box", json!({"length": 5, "width": 5, "height": "d", "body_name": "Extra"}));
+            }
+        }
+        let shown = tab_preview(&mut s, json!({}), &[(&tab, false)]);
+        let r = &shown["files"][0];
+        assert!(r["reason"] == "does_not_rebuild" && r["detail"].as_str().is_some_and(|d| d.contains(said)), "{said}: {shown}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tab, a file on disk it records, and a tab below that file: the file is left out and not prepared, so the tab below is asked for what
+/// the file holds as saved, not what it would have been written with.
+#[test]
+fn a_tab_below_a_file_a_tab_records_is_asked_as_that_file_is_saved() {
+    let dir = folder("tab-chain");
+    let (top, middle, bottom) = (dir.join("top.sc"), dir.join("middle.sc"), dir.join("bottom.sc"));
+    save_part(&bottom, "h", "5 mm", &[]);
+    linking(&middle, "5 mm", &bottom, true);
+    linking(&top, "5 mm", &middle, true);
+    let mut s = master(&dir, &[(&top, "Top")], "9 mm");
+    s.open_designs.set([&top, &bottom].map(|f| f.display().to_string()));
+    let (upper, lower) = (opened(&top), opened(&bottom));
+    let shown = tab_preview(&mut s, json!({}), &[(&upper, false), (&lower, false)]);
+    let states = ["top.sc", "middle.sc", "bottom.sc"].map(|f| (row(&shown, f)["state"].clone(), row(&shown, f)["reason"].clone()));
+    let want = [(json!("ready"), Value::Null), (json!("left_out"), json!("owner_in_tab")), (json!("unchanged"), Value::Null)];
+    assert_eq!(states, want, "{shown}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A tab's file as saved still names what it names: with `frame.sc` linking, on disk, the file `door.sc.bak` leads to (a symbolic link
+/// to `reference.sc`) and relinked away from it, unsaved, in its tab, `door.sc` is still left out, as its save would replace a backup
+/// that the saved `frame.sc` uses; both keep their bytes.
+#[cfg(unix)]
+#[test]
+fn a_backup_the_saved_tab_names_is_kept_whatever_the_tab_names_now() {
+    let dir = folder("tab-backup");
+    let (door, other, frame, reference) = (dir.join("door.sc"), dir.join("other.sc"), dir.join("frame.sc"), dir.join("reference.sc"));
+    for part in [&door, &other, &reference] {
+        save_part(part, "h", "5 mm", &[]);
+    }
+    std::os::unix::fs::symlink(&reference, backup(&door)).unwrap();
+    linking(&frame, "5 mm", &reference, true);
+    let mut s = master(&dir, &[(&door, "Door"), (&frame, "Frame")], "9 mm");
+    s.open_designs.set([frame.display().to_string()]);
+    let mut tab = opened(&frame);
+    run(&mut tab, "component.relink", json!({"component": "Inner", "path": other}));
+    let before = disk(&[door.clone(), reference.clone()]);
+    let shown = tab_preview(&mut s, json!({}), &[(&tab, false)]);
+    let r = row(&shown, "door.sc");
+    assert!(r["reason"] == "open_in_tab" && r["detail"].as_str().is_some_and(|d| d.contains("frame.sc")), "{shown}");
+    tab_write(&mut s, json!({}), &shown, &mut [&mut tab]);
+    assert_eq!(disk(&[door.clone(), reference.clone()]), before, "the file and the backup the saved frame links keep their bytes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An offered plan's edit goes to the tab previewed, and only while it is the one tab open on its file: a name that leads to that file
+/// since the preview (a symbolic link moved) makes a second, and nothing is written or adopted.
+#[cfg(unix)]
+#[test]
+fn a_tab_edit_goes_to_the_tab_previewed_or_to_none() {
+    let dir = folder("tab-who");
+    let (a, b, alias) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("alias.sc"));
+    save_part(&a, "h", "5 mm", &[]);
+    std::fs::copy(&a, &b).unwrap();
+    std::os::unix::fs::symlink(&a, &alias).unwrap();
+    let mut s = master(&dir, &[(&b, "B")], "9 mm");
+    let (first, second) = (opened(&alias), opened(&b));
+    s.open_designs.set([&alias, &b].map(|f| f.display().to_string()));
+    let given = |tabs: [&Session; 2]| tabs.map(|tab| TabSnapshot::of(tab, false).unwrap()).into_iter().collect::<Vec<_>>();
+    let mut copy = s.scratch();
+    copy.path.clone_from(&s.path);
+    let (shown, plan) = copy.preview_link_values(&Caller::current(), &json!({}), &given([&first, &second])).unwrap();
+    assert_eq!(row(&shown, "b.sc")["state"], "ready", "{shown}");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&b, &alias).unwrap();
+    s.offer_link_values(plan, given([&first, &second]));
+    let done = write_shown(&mut s, json!({}), &shown);
+    assert!(done["committed"] == false && s.take_link_value_edits().is_empty(), "{done}");
+    assert_eq!((own(&first, "h"), own(&second, "h")), ("5 mm".into(), "5 mm".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Two tabs of equal designs, opened through two names that lead to the files the other way round after the preview: the write is the
+/// tab previewed's or nobody's, so it gives the new preview and neither tab changes.
+#[cfg(unix)]
+#[test]
+fn a_tab_edit_is_not_made_in_a_tab_two_names_were_swapped_to() {
+    let dir = folder("tab-swap");
+    let (a, b, one, two) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("one.sc"), dir.join("two.sc"));
+    save_part(&a, "h", "5 mm", &[]);
+    std::fs::copy(&a, &b).unwrap();
+    let point = |name: &Path, to: &Path| {
+        let _ = std::fs::remove_file(name);
+        std::os::unix::fs::symlink(to, name).unwrap();
+    };
+    point(&one, &b);
+    point(&two, &a);
+    let mut s = master(&dir, &[(&b, "B")], "9 mm");
+    let (first, second) = (opened(&one), opened(&two));
+    s.open_designs.set([&one, &two].map(|f| f.display().to_string()));
+    let shown = tab_preview(&mut s, json!({}), &[(&first, false), (&second, false)]);
+    point(&one, &a);
+    point(&two, &b);
+    s.offer_link_values(None, tabs_of(&[(&first, false), (&second, false)]));
+    let done = write_shown(&mut s, json!({}), &shown);
+    assert!(done["committed"] == false && s.take_link_value_edits().is_empty(), "{done}");
+    assert_eq!((own(&first, "h"), own(&second, "h")), ("5 mm".into(), "5 mm".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The backup of a tab's file is what that file was: a file this call would replace there, as it or as its backup (the backup of
+/// `frame.sc` a symbolic link to `door.sc`), is left out naming the tab, and keeps its bytes.
+#[cfg(unix)]
+#[test]
+fn a_file_a_tabs_backup_leads_to_is_left_out() {
+    let dir = folder("tab-own-backup");
+    let (door, frame) = (dir.join("door.sc"), dir.join("frame.sc"));
+    save_part(&door, "h", "5 mm", &[]);
+    save_part(&frame, "h", "5 mm", &[]);
+    std::os::unix::fs::symlink(&door, backup(&frame)).unwrap();
+    let mut s = master(&dir, &[(&door, "Door"), (&frame, "Frame")], "9 mm");
+    s.open_designs.set([frame.display().to_string()]);
+    let mut tab = opened(&frame);
+    let before = disk(std::slice::from_ref(&door));
+    let shown = tab_preview(&mut s, json!({}), &[(&tab, false)]);
+    let said = "the backup of `frame.sc`, open in a tab, is this file";
+    assert_eq!((&row(&shown, "door.sc")["reason"], &row(&shown, "door.sc")["detail"]), (&json!("open_in_tab"), &json!(said)), "{shown}");
+    tab_write(&mut s, json!({}), &shown, &mut [&mut tab]);
+    assert_eq!((disk(std::slice::from_ref(&door)), own(&tab, "h")), (before, "9 mm".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The files of the drawings of this design and of a tab are kept as their links are, and so is this design's own backup: a file whose
+/// save would replace one is left out, and keeps its bytes. A drawing saved between the preview and the write makes a new preview.
+#[cfg(unix)]
+#[test]
+fn drawing_files_and_this_designs_backup_are_kept() {
+    for (k, case) in ["this design's drawing", "a tab's drawing", "this design's backup"].into_iter().enumerate() {
+        let dir = folder(&format!("kept-{k}"));
+        let (door, frame) = (dir.join("door.sc"), dir.join("frame.sc"));
+        save_part(&door, "h", "5 mm", &[]);
+        save_part(&frame, "h", "5 mm", &[]);
+        std::fs::copy(&door, backup(&door)).unwrap();
+        let mut s = master(&dir, &[(&door, "Door"), (&frame, "Frame")], "9 mm");
+        s.open_designs.set([frame.display().to_string()]);
+        let (mut tab, sheet) = (opened(&frame), backup(&door).display().to_string());
+        (k == 2).then(|| std::os::unix::fs::symlink(&door, backup(&dir.join("master.sc"))).unwrap());
+        let before = disk(std::slice::from_ref(&door));
+        let (shown, plan) = s.preview_link_values(&Caller::current(), &json!({}), &tabs_of(&[(&tab, false)])).unwrap();
+        match k {
+            0 => s.drawing_files.extend([(1, sheet)]),
+            1 => tab.drawing_files.extend([(1, sheet)]),
+            _ => assert_eq!(row(&shown, "door.sc")["reason"], "open_in_tab", "{case}: {shown}"),
+        }
+        s.offer_link_values(plan, tabs_of(&[(&tab, false)]));
+        let done = write_shown(&mut s, json!({}), &shown);
+        assert_eq!((&row(&done, "door.sc")["reason"], &done["committed"]), (&json!("open_in_tab"), &json!(k == 2)), "{case}: {done}");
+        assert_eq!(disk(std::slice::from_ref(&door)), before, "{case}");
+    }
+}
+
+/// A save that would replace a backup holding anything but a design is left out, at the preview and at a later write: behind
+/// the backup's name, the drawing file of `frame.sc`, a design the write does not reach; a point cloud; a Render map; a STEP file; and a
+/// backup that can't be read. The file and its backup keep their bytes.
+#[test]
+fn a_backup_that_is_not_a_design_is_never_replaced() {
+    let dir = folder("backup-content");
+    let (frame, sheet) = (dir.join("frame.sc"), dir.join("frame.scdwg"));
+    let mut drawn = save_part(&frame, "h", "5 mm", &[]);
+    run(&mut drawn, "drawing.create", json!({"name": "Frame"}));
+    run(&mut drawn, "drawing.save_file", json!({"path": sheet}));
+    let cases: &[(&str, Option<&[u8]>)] = &[
+        ("drawing", Some(&std::fs::read(&sheet).unwrap())),
+        ("cloud", Some(b"ply\nformat ascii 1.0\nelement vertex 0\nend_header\n")),
+        ("map", Some(b"\x89PNG\r\n\x1a\n")),
+        ("step", Some(b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n")),
+        ("unreadable", None),
+        #[cfg(unix)]
+        ("dangling", None),
+        ("lookup", None),
+    ];
+    for &(case, bytes) in cases {
+        let dir = folder(&format!("backup-content-{case}"));
+        let door = dir.join("door.sc");
+        save_part(&door, "h", "5 mm", &[]);
+        let mut s = master(&dir, &[(&door, "Door")], "9 mm");
+        let put = || match (case, bytes) {
+            (_, Some(bytes)) => std::fs::write(backup(&door), bytes),
+            #[cfg(unix)]
+            ("dangling", _) => std::os::unix::fs::symlink(dir.join("gone.sc"), backup(&door)),
+            ("lookup", _) => Ok(()).inspect(|()| super::FAIL_LOOKUP.with(|f| f.set(true))),
+            _ => std::fs::create_dir(backup(&door)),
+        };
+        put().unwrap();
+        let before = disk(std::slice::from_ref(&door));
+        let shown = preview(&mut s, json!({}));
+        let said = row(&shown, "door.sc")["detail"].clone();
+        assert!(said.as_str().unwrap().starts_with("its backup `door.sc.bak` "), "{case}: {shown}");
+        write_shown(&mut s, json!({}), &shown);
+        let _ = (std::fs::remove_file(backup(&door)), std::fs::remove_dir(backup(&door)), super::FAIL_LOOKUP.with(|f| f.set(false)));
+        let shown = preview(&mut s, json!({}));
+        assert_eq!(row(&shown, "door.sc")["state"], "ready", "{case}: {shown}");
+        put().unwrap();
+        let done = write_shown(&mut s, json!({}), &shown);
+        assert_eq!((&row(&done, "door.sc")["state"], &row(&done, "door.sc")["detail"]), (&json!("left_out"), &said), "{case}: {done}");
+        assert_eq!(disk(std::slice::from_ref(&door)), before, "{case}");
+        assert_eq!(std::fs::read_link(backup(&door)).ok(), (case == "dangling").then(|| dir.join("gone.sc")), "{case}");
+    }
+    super::FAIL_LOOKUP.with(|f| f.set(false));
 }

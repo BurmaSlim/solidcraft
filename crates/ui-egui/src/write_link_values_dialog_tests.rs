@@ -646,7 +646,7 @@ fn every_failure_is_shown_with_a_way_on() {
         h.frames(2);
         let error = form(h).error.clone().unwrap_or_default();
         assert!(error.contains(why), "{what}: {error}");
-        assert!(!h.widgets(&error).is_empty(), "{what}: shown");
+        assert!(!h.widgets(&shown(&error)).is_empty(), "{what}: shown");
         assert_eq!((h.widgets(tr(PREVIEW)).len(), drawn(h)), (1, true), "{what}");
         assert!(h.app.session.command_check().is_some() || form(h).plan.is_none(), "{what}");
     };
@@ -745,13 +745,13 @@ fn every_failure_is_shown_with_a_way_on() {
     assert_eq!(read(&paths), before);
     // A save that fails beside one that is written, and the write that answers with a new preview.
     let (mut h, paths) = window(["door.sc", "shelf.sc"]);
-    std::fs::create_dir_all(solidcraft_engine::io::backup_path(&paths[0]).join("in the way")).unwrap();
     opened(&mut h);
+    std::fs::create_dir_all(solidcraft_engine::io::backup_path(&paths[0]).join("in the way")).unwrap();
     press(&mut h, WRITE);
     h.frames(2);
     assert_eq!(states(&h), ["failed", "saved"]);
     let detail = form(&h).files()[0]["detail"].as_str().unwrap().to_owned();
-    assert_eq!((h.widgets(&detail).len(), h.widgets(tr(PREVIEW)).len(), drawn(&h)), (1, 1, true));
+    assert_eq!((h.widgets(&shown(&detail)).len(), h.widgets(tr(PREVIEW)).len(), drawn(&h)), (1, 1, true));
     let row = |file: &str, state: &str| std::format!("{file}: {}", solidcraft_ui_text::tr_by_id(&std::format!("ui.write_values.{state}")));
     assert_eq!((h.widgets(&row("door.sc", "failed")).len(), h.widgets(&row("shelf.sc", "saved")).len()), (1, 1));
     let backup = |path: &Path| solidcraft_engine::io::backup_path(path);
@@ -882,10 +882,12 @@ fn three_levels_are_written_and_a_row_left_out_for_its_owner_says_so() {
     let order: Vec<&str> = form(&h).files().iter().filter_map(|r| r["path"].as_str()).collect();
     assert_eq!(order, [&mid, &low, &leaf, &stuck, &under].map(|p| p.to_str().unwrap()));
     assert_eq!(states(&h), ["ready", "ready", "ready", "left_out", "left_out"]);
-    let held = format("ui.write_values.held_in", &[("component", "Inner"), ("file", "`mid.sc`")]);
-    let taken = format("ui.write_values.records", &[("files", "`low.sc`")]);
+    let held = format("ui.write_values.held_in", &[("component", &quoted("Inner")), ("file", &quoted("mid.sc"))]);
+    let held = format("ui.write_values.asked_by", &[("placements", &held)]);
+    let taken = format("ui.write_values.records", &[("files", &quoted("low.sc"))]);
     let owner = form(&h).files()[4]["detail"].as_str().unwrap().to_owned();
     assert!(owner.starts_with("`stuck.sc`, which links it, is not written: `stuck.sc`: "), "{owner}");
+    let owner = shown(&owner);
     for text in [&held, &taken, &owner] {
         assert!(!h.widgets(text).is_empty(), "{text} is shown");
     }
@@ -929,16 +931,21 @@ fn a_side_is_picked_kept_through_the_new_preview_and_written() {
     let before = read(&[door.clone(), other.clone()]);
     opened(&mut h);
     assert_eq!(states(&h), ["left_out", "left_out"]);
-    let side = |value: &str, who: &str| format("ui.write_values.side", &[("values", &std::format!("`h` {value}")), ("placements", who)]);
-    for text in [format("ui.write_values.leave", &[("file", "`door.sc`")]), side("9 mm", "`Part 0`"), side("7 mm", "`Door 7`")] {
+    let side = |value: &str, who: &str| {
+        format("ui.write_values.side", &[("values", &std::format!("{} {value}", quoted("h"))), ("placements", &quoted(who))])
+    };
+    for text in [format("ui.write_values.leave", &[("file", &quoted("door.sc"))]), side("9 mm", "Part 0"), side("7 mm", "Door 7")] {
         assert_eq!(h.widgets(&text).len(), 1, "{text} is offered: {:?}", form(&h).reply);
     }
-    h.step(&json!({"widget": side("7 mm", "`Door 7`")})).unwrap();
+    h.step(&json!({"widget": side("7 mm", "Door 7")})).unwrap();
     settle(&mut h);
     let door_row = form(&h).files()[0].clone();
     assert_eq!((&door_row["state"], &door_row["chosen"], chosen_side(form(&h), &door_row)), (&json!("ready"), &json!(1), Some(1)), "{door_row}");
+    // The values written come from the side picked: its placement is named, the other side's is not.
+    let asked = |who: &str| format("ui.write_values.asked_by", &[("placements", &quoted(who))]);
+    assert_eq!((h.widgets(&asked("Door 7")).len(), h.widgets(&asked("Part 0")).len()), (1, 0));
     h.step(&json!({"widget": std::format!("door.sc: {}", tr!("ui.write_values.ready"))})).unwrap();
-    h.step(&json!({"widget": side("7 mm", "`Other 7`")})).unwrap();
+    h.step(&json!({"widget": side("7 mm", "Other 7")})).unwrap();
     settle(&mut h);
     let rows = form(&h).files().to_vec();
     assert_eq!((&rows[0]["reason"], &rows[1]["state"]), (&json!("not_chosen"), &json!("ready")), "the untick outlives the pick: {rows:?}");
@@ -948,8 +955,8 @@ fn a_side_is_picked_kept_through_the_new_preview_and_written() {
     assert_eq!(states(&h), ["left_out", "saved"]);
     let now = read(&[door.clone(), other.clone()]);
     assert!(now[0] == before[0] && now[1].0 != before[1].0, "other.sc alone is written");
-    let still = format("ui.write_values.still_asks", &[("placement", "`Part 1`"), ("values", "`h` 9 mm")]);
-    let own = format("ui.write_values.own_values", &[("placements", "`Part 1`"), ("file", "`other.sc`")]);
+    let still = format("ui.write_values.still_asks", &[("placement", &quoted("Part 1")), ("values", &std::format!("{} 9 mm", quoted("h")))]);
+    let own = format("ui.write_values.own_values", &[("placements", &quoted("Part 1")), ("file", &quoted("other.sc"))]);
     for text in [&still, &own] {
         assert_eq!(h.widgets(text).len(), 1, "{text} is shown");
     }
@@ -981,4 +988,156 @@ fn an_untick_and_a_tick_again_give_back_the_files_below() {
     press(&mut h, WRITE);
     h.frames(3);
     assert_eq!(states(&h), ["saved", "saved"]);
+}
+
+/// Every text one more frame paints.
+fn painted(h: &mut Harness) -> Vec<String> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    let out = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        h.app.logic(ui.ctx());
+        h.app.ui(ui);
+    });
+    let mut texts = Vec::new();
+    out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+    texts
+}
+
+/// `door.sc` open in a tab behind, with an unsaved edit of its own, which a link of that design records.
+fn tab_behind(h: &mut Harness, door: &Path) {
+    let mut tab = Session::default();
+    tab.execute("doc.open", &json!({"path": door})).unwrap();
+    tab.execute("parameters.add", &json!({"name": "extra", "expression": "2 mm"})).unwrap();
+    crate::documents::open_tab_behind(&mut h.app, tab).unwrap();
+    h.frames(2);
+}
+
+fn own(s: &Session, name: &str) -> Option<String> {
+    s.doc.own_parameter_values().get(name).cloned()
+}
+
+/// A design open in a tab behind, with an unsaved edit of its own: its row says its values change in its tab, and Write sets them there
+/// and saves the other file, the row saying so; its file keeps its bytes. Shown, the tab has the new values and its edit, and one Undo
+/// there gives back the old values. A call through the control channel gives no tab: the file is left out and keeps its bytes.
+#[test]
+fn a_tab_is_written_in_its_tab_with_one_undo_step() {
+    let (mut h, [door, _]) = window(["door.sc", "shelf.sc"]);
+    tab_behind(&mut h, &door);
+    let before = read(std::slice::from_ref(&door));
+    let control = |h: &mut Harness, params: Value| {
+        let (reply, _) = h.call_queued("engine.execute", json!({"command": COMMAND, "params": params}));
+        reply["result"].clone()
+    };
+    let shown = control(&mut h, json!({"dry_run": true}));
+    assert_eq!(shown["files"][0]["reason"], "open_in_tab", "{shown}");
+    let done = control(&mut h, json!({"preview": shown["preview"]}));
+    assert_eq!((&done["files"][0]["reason"], read(std::slice::from_ref(&door))), (&json!("open_in_tab"), before.clone()), "{done}");
+    opened(&mut h);
+    assert_eq!(states(&h), ["ready", "unchanged"], "the control channel's write saved shelf.sc");
+    let label = |state: &str| std::format!("door.sc: {}", solidcraft_ui_text::tr_by_id(&std::format!("ui.write_values.{state}")));
+    assert_eq!((h.widgets(&label("ready_in_tab")).len(), h.widgets(tr!("ui.write_values.tab_warning")).len()), (1, 1));
+    press(&mut h, WRITE);
+    h.frames(3);
+    assert_eq!((states(&h), h.widgets(&label("changed_in_tab")).len()), (vec!["changed_in_tab".to_owned(), "unchanged".to_owned()], 1));
+    assert_eq!(read(std::slice::from_ref(&door)), before, "its file and its backup keep their bytes");
+    crate::documents::switch(&mut h.app, 1);
+    h.frames(2);
+    assert_eq!((own(&h.app.session, "h"), own(&h.app.session, "extra")), (Some("9 mm".into()), Some("2 mm".into())));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((own(&h.app.session, "h"), own(&h.app.session, "extra")), (Some("5 mm".into()), Some("2 mm".into())), "one undo step");
+}
+
+/// When the command's completion reports an error after it ran, the tab's values are not set; a later write of another selection, from a
+/// new preview, does not set them either.
+#[test]
+fn a_tab_edit_is_never_carried_to_another_write() {
+    let (mut h, [door, _]) = window(["door.sc", "shelf.sc"]);
+    tab_behind(&mut h, &door);
+    opened(&mut h);
+    let label = |file: &str, state: &str| std::format!("{file}: {}", solidcraft_ui_text::tr_by_id(&std::format!("ui.write_values.{state}")));
+    h.step(&json!({"widget": label("shelf.sc", "ready")})).unwrap();
+    press(&mut h, PREVIEW);
+    settle(&mut h);
+    AFTER_COMMAND.set(Some("the window lost the reply".into()));
+    press(&mut h, WRITE);
+    h.frames(3);
+    let tab_h = |h: &Harness| h.app.docs.background().find_map(|s| own(s, "extra").and(own(s, "h")));
+    assert!(tab_h(&h) == Some("5 mm".into()) && form(&h).error.is_some(), "{:?}", form(&h).error);
+    h.step(&json!({"widget": label("shelf.sc", "left_out")})).unwrap();
+    h.step(&json!({"widget": label("door.sc", "ready_in_tab")})).unwrap();
+    press(&mut h, PREVIEW);
+    settle(&mut h);
+    press(&mut h, WRITE);
+    h.frames(3);
+    assert_eq!((states(&h), tab_h(&h)), (vec!["left_out".to_owned(), "saved".to_owned()], Some("5 mm".into())), "nothing earlier is adopted");
+}
+
+/// No text the window shows holds a backtick, with every kind of row: a tab, a file left out for it (the command's words name files in
+/// backticks), a file written for its records, one whose placements ask for different values with a side picked, and after Write.
+#[test]
+fn the_window_shows_no_backtick() {
+    let mut h = Harness::new();
+    let [knob, door, leaf, mid, shelf] = ["knob.sc", "door.sc", "leaf.sc", "mid.sc", "shelf.sc"].map(|f| h.dir.join(f));
+    for part in [&knob, &leaf, &shelf] {
+        save_part(part);
+    }
+    linking(&door, "5 mm", &knob);
+    linking(&mid, "5 mm", &leaf);
+    h.app.run("parameters.add", json!({"name": "value", "expression": "9 mm"})).unwrap();
+    for (path, name, passed) in [(&door, "Door", "value"), (&mid, "Mid", "value"), (&shelf, "Shelf", "value"), (&shelf, "Shelf 7", "7 mm")] {
+        h.app.session.execute("component.insert_design", &json!({"path": path, "name": name, "parameter_expressions": {"h": passed}})).unwrap();
+    }
+    h.app.run("file.save", json!({"path": h.dir.join("master.sc")})).unwrap();
+    h.frames(2);
+    tab_behind(&mut h, &door);
+    opened(&mut h);
+    let reasons: Vec<_> = form(&h).files().iter().map(|r| (r["path"].as_str().unwrap().to_owned(), r["reason"].clone())).collect();
+    assert!(reasons.iter().any(|(_, r)| r == "owner_in_tab") && reasons.iter().any(|(_, r)| r == "conflict"), "{reasons:?}");
+    let side = format("ui.write_values.side", &[("values", &std::format!("{} 7 mm", quoted("h"))), ("placements", &quoted("Shelf 7"))]);
+    h.step(&json!({"widget": side})).unwrap();
+    settle(&mut h);
+    let ticks = |texts: &[String]| texts.iter().filter(|t| t.contains('`')).cloned().collect::<Vec<_>>();
+    assert_eq!(ticks(&painted(&mut h)), Vec::<String>::new(), "{:?}", form(&h).reply);
+    press(&mut h, WRITE);
+    h.frames(3);
+    assert!(states(&h).iter().any(|s| s == "changed_in_tab"), "{:?}", form(&h).reply);
+    assert_eq!(ticks(&painted(&mut h)), Vec::<String>::new(), "{:?}", form(&h).reply);
+    assert_eq!(shown("`a.sc` and `b` but a lone ` stays"), std::format!("{} and {} but a lone ` stays", quoted("a.sc"), quoted("b")));
+}
+
+/// A tab left in Drawing, Render or Forms, idle or holding values typed and not applied, and an idle tab in Model that a window job is
+/// aimed at: each is left out, saying to finish there and switch it to Model, and keeps its values. An idle tab in Model is written
+/// (`a_tab_is_written_in_its_tab_with_one_undo_step`).
+#[test]
+fn a_tab_is_written_only_from_model_holding_nothing() {
+    for case in ["drawing", "drawing typed", "render", "render typed", "FORM", "FORM typed", "job"] {
+        let (place, holding) = case.split_once(' ').map_or((case, false), |(place, _)| (place, true));
+        let (mut h, [door, _]) = window(["door.sc", "shelf.sc"]);
+        h.app.preferences.keep_work_on_tab_switch = true;
+        tab_behind(&mut h, &door);
+        crate::documents::switch(&mut h.app, 1);
+        let tab = h.app.docs.active_tab();
+        match place {
+            "FORM" => h.app.ui.tab = place.into(),
+            "job" => {}
+            _ => crate::workspace::enter(&mut h.app, place).unwrap(),
+        }
+        holding.then(|| crate::params_dialog::open(&mut h.app));
+        h.app.params.iter_mut().for_each(|p| _ = p.editing.insert("h".into(), "7 mm".into()));
+        crate::documents::switch(&mut h.app, 0);
+        h.app.rebuild_queue.extend((place == "job").then(|| (tab, "edit.undo".to_owned(), json!({}))));
+        opened(&mut h);
+        press(&mut h, WRITE);
+        h.frames(3);
+        let row = form(&h).files()[0].clone();
+        let said = "being changed in its tab, or not in Model: finish there and switch it to Model first";
+        assert_eq!((&row["reason"], &row["detail"]), (&json!("open_in_tab"), &json!(said)), "{case}");
+        assert!(h.app.docs.background().any(|s| own(s, "h") == Some("5 mm".into())), "{case}");
+    }
 }

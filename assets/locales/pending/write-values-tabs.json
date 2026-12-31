@@ -1,0 +1,58 @@
+{
+  "ar": {
+    "ui.write_values.asked_by": "تطلبها {placements}",
+    "ui.write_values.changed_in_tab": "تغيّر في علامة تبويبه، ولم يُحفظ",
+    "ui.write_values.name": "«{name}»",
+    "ui.write_values.ready_in_tab": "يتغيّر في علامة تبويبه",
+    "ui.write_values.tab_warning": "تصميم مفتوح في علامة تبويب أخرى يأخذ قيمه هناك ولا يُحفظ: يبقى ملفه ونسخته الاحتياطية كما هما."
+  },
+  "de": {
+    "ui.write_values.asked_by": "Verlangt von {placements}",
+    "ui.write_values.changed_in_tab": "In seinem Tab geändert, nicht gespeichert",
+    "ui.write_values.name": "„{name}“",
+    "ui.write_values.ready_in_tab": "Ändert sich in seinem Tab",
+    "ui.write_values.tab_warning": "Ein in einem anderen Tab geöffnetes Design erhält seine Werte dort und wird nicht gespeichert: Seine Datei und deren Sicherung bleiben unverändert."
+  },
+  "en": {
+    "ui.write_values.asked_by": "Asked for by {placements}",
+    "ui.write_values.changed_in_tab": "Changed in its tab, not saved",
+    "ui.write_values.name": "“{name}”",
+    "ui.write_values.ready_in_tab": "Changes in its tab",
+    "ui.write_values.tab_warning": "A design open in another tab gets its values there and is not saved: its file and its backup stay as they are."
+  },
+  "he": {
+    "ui.write_values.asked_by": "התבקש על ידי {placements}",
+    "ui.write_values.changed_in_tab": "השתנה בכרטיסייה שלו, לא נשמר",
+    "ui.write_values.name": "\"{name}\"",
+    "ui.write_values.ready_in_tab": "משתנה בכרטיסייה שלו",
+    "ui.write_values.tab_warning": "עיצוב הפתוח בכרטיסייה אחרת מקבל שם את ערכיו ואינו נשמר: הקובץ שלו והגיבוי שלו נשארים כפי שהם."
+  },
+  "ja": {
+    "ui.write_values.asked_by": "{placements} が求めています",
+    "ui.write_values.changed_in_tab": "タブ内で変更済み（未保存）",
+    "ui.write_values.name": "「{name}」",
+    "ui.write_values.ready_in_tab": "タブ内で変更されます",
+    "ui.write_values.tab_warning": "別のタブで開いているデザインはそこで値を受け取り、保存されません。そのファイルとバックアップはそのままです。"
+  },
+  "ko": {
+    "ui.write_values.asked_by": "{placements}이(가) 요청함",
+    "ui.write_values.changed_in_tab": "탭에서 변경됨, 저장되지 않음",
+    "ui.write_values.name": "“{name}”",
+    "ui.write_values.ready_in_tab": "탭에서 변경됨",
+    "ui.write_values.tab_warning": "다른 탭에 열린 디자인은 그곳에서 값을 받으며 저장되지 않습니다. 해당 파일과 백업은 그대로 유지됩니다."
+  },
+  "vi": {
+    "ui.write_values.asked_by": "Được yêu cầu bởi {placements}",
+    "ui.write_values.changed_in_tab": "Đã thay đổi trong thẻ của nó, chưa lưu",
+    "ui.write_values.name": "“{name}”",
+    "ui.write_values.ready_in_tab": "Thay đổi trong thẻ của nó",
+    "ui.write_values.tab_warning": "Một thiết kế đang mở ở thẻ khác nhận giá trị tại đó và không được lưu: tệp và bản sao lưu của nó giữ nguyên."
+  },
+  "zh": {
+    "ui.write_values.asked_by": "由 {placements} 要求",
+    "ui.write_values.changed_in_tab": "已在其标签页中更改，未保存",
+    "ui.write_values.name": "“{name}”",
+    "ui.write_values.ready_in_tab": "在其标签页中更改",
+    "ui.write_values.tab_warning": "在另一个标签页中打开的设计会在那里获得其值且不会保存：其文件及其备份保持不变。"
+  }
+}

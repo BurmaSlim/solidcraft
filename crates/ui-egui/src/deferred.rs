@@ -295,6 +295,11 @@ impl DocJobs {
             && !self.chat_jobs.has_chat_work()
     }
 
+    /// Whether a Link Parameters dialog or a dimension's edit waits here for the design.
+    pub(crate) fn waits(&self) -> bool {
+        self.link_parameters_waiting.is_some() || !self.dim_waiting.is_empty()
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
     }

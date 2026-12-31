@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::progress::Progress;
-use solidcraft_engine::{LinkValuesCaller, LinkValuesPlan};
+use solidcraft_engine::{LinkValuesCaller, LinkValuesPlan, LinkValuesTab};
 use solidcraft_ui_text::{format, tr};
 
 use crate::{SolveApp, ui_kit};
@@ -28,6 +28,7 @@ const SAID: &[&str] = &[
     "signed",
     "open_in_tab",
     "configuration",
+    "owner_in_tab",
     "owner_not_written",
     "conflict",
     "not_chosen",
@@ -169,6 +170,23 @@ pub fn open(app: &mut SolveApp, component: Option<u64>) {
     app.write_values = Some(form);
 }
 
+/// The designs open in the other tabs, each as the command reads it there and would write it there, with whether the window is changing
+/// it.
+fn tabs(app: &SolveApp) -> Vec<LinkValuesTab> {
+    app.docs.background_slots().filter_map(|slot| LinkValuesTab::of(&slot.session, busy(app, slot))).collect()
+}
+
+/// Whether the window is changing the design in the tab `slot`: work kept with it; a load or rebuild queued for it; an assistant's
+/// turn on it from anywhere, a sketch refresh of it, or an edit prepared to start in it.
+fn busy(app: &SolveApp, slot: &crate::documents::DocSlot) -> bool {
+    let (tab, uid) = (slot.tab, slot.session.uid);
+    slot.holds_work()
+        || app.file_load.holds_tab(tab, slot.session.path.as_deref())
+        || app.rebuild_queue.iter().any(|(queued, _, _)| *queued == tab)
+        || crate::documents::is_tab_busy_elsewhere(app, tab, uid)
+        || app.prepared_edit_starts.contains_key(&uid)
+}
+
 /// Start a preview of `request`, saying `why`; `form` keeps the one it shows until this one is in.
 fn preview(app: &SolveApp, form: &mut Form, request: Value, why: Option<&'static str>) {
     form.error = why.map(|why| tr(why).to_owned());
@@ -178,7 +196,7 @@ fn preview(app: &SolveApp, form: &mut Form, request: Value, why: Option<&'static
     copy.set_validation(app.preferences.validation);
     let progress = Arc::new(Progress::default());
     let (tx, done) = std::sync::mpsc::channel();
-    let (watched, asked, caller) = (progress.clone(), request.clone(), LinkValuesCaller::current());
+    let (watched, asked, caller, given) = (progress.clone(), request.clone(), LinkValuesCaller::current(), tabs(app));
     #[cfg(test)]
     let (gate, panics, deep) = (tests::GATE.take(), tests::PANICS.take(), tests::DEEP.take());
     let work = move || {
@@ -195,7 +213,7 @@ fn preview(app: &SolveApp, form: &mut Form, request: Value, why: Option<&'static
             let _ = tx.send(Err(solidcraft_engine::EngineError::Internal(COMMAND.into(), words).to_string()));
             return;
         }
-        let made = solidcraft_engine::doc::progress::watch(watched, || copy.preview_link_values(&caller, &asked));
+        let made = solidcraft_engine::doc::progress::watch(watched, || copy.preview_link_values(&caller, &asked, &given));
         let _ = tx.send(made.map_err(|e| e.to_string()));
     };
     // The browser build has no threads.
@@ -214,23 +232,33 @@ fn preview(app: &SolveApp, form: &mut Form, request: Value, why: Option<&'static
     form.job = Some(Job { done, request, progress });
 }
 
-/// Write what the preview shown says, or preview again when what it was worked out from is not as it was.
+/// Write what the preview shown says, or preview again when what it was worked out from is not as it was. A tab's values are adopted
+/// there before the reply is shown, which then says how each tab ended.
 fn write(app: &mut SolveApp, form: &mut Form) {
     let Some(plan) = form.plan.take() else { return };
     // As `run` sets it.
     app.session.set_validation(app.preferences.validation);
-    if !plan.is_current(&app.session) {
+    let given = tabs(app);
+    if !plan.is_current(&app.session, &given) {
         preview(app, form, form.request.clone(), Some("ui.write_values.stale"));
         return;
     }
     let mut params = form.request.clone();
     params["preview"] = form.reply["preview"].clone();
-    app.session.offer_link_values(plan);
+    app.session.offer_link_values(Some(plan), given);
     let written = app.run(COMMAND, params);
     app.session.withdraw_link_values();
+    let edits = app.session.take_link_value_edits();
     form.error = None;
     match written {
-        Ok(reply) => form.take(reply, None),
+        Ok(mut reply) => {
+            for edit in edits {
+                let busy = app.docs.background_slots().find(|slot| slot.session.uid == edit.uid()).is_some_and(|slot| busy(app, slot));
+                let tab = app.docs.background_slot_mut(edit.uid()).map(|slot| (&mut slot.session, busy));
+                solidcraft_engine::adopt_link_values(edit, tab, &mut reply);
+            }
+            form.take(reply, None);
+        }
         Err(e) => form.error = Some(format("ui.write_values.maybe_written", &[("error", &e)])),
     }
 }
@@ -296,13 +324,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut picked = None;
     let (closed, action) = window.show(ctx, !running && !enter, |ui| {
         ui_kit::text(ui, tr!("ui.write_values.warning"), ui_kit::Text::Note("write_values_warning"));
+        if form.files().iter().any(|row| row["tab"] == true) {
+            ui_kit::text(ui, tr!("ui.write_values.tab_warning"), ui_kit::Text::Note("write_values_tab_warning"));
+        }
         if let Some(job) = &form.job {
             let file = job.progress.item().map(|(file, _, _)| std::format!(" {file}")).unwrap_or_default();
             ui_kit::text(ui, &std::format!("{}{file}", tr!("ui.write_values.working")), ui_kit::Text::Hint("write_values_working"));
         }
         ui.add_enabled_ui(!running, |ui| picked = rows(ui, &mut form));
         if let Some(error) = &form.error {
-            ui_kit::text(ui, error, ui_kit::Text::Error("write_values_error"));
+            ui_kit::text(ui, &shown(error), ui_kit::Text::Error("write_values_error"));
         }
     });
     for (handle, key) in [("write_values:ok", "dialog:ok"), ("write_values:cancel", "dialog:cancel")] {
@@ -361,10 +392,12 @@ fn names(rows: &[Value]) -> Vec<String> {
     paths.iter().map(name).collect()
 }
 
-/// A row's state in words, or as the command gave it.
-fn state_text(state: &str) -> &str {
+/// A row's state in words, or as the command gave it; a tab's in its own words.
+fn state_text(state: &str, tab: bool) -> &str {
     match state {
+        "ready" if tab => tr!("ui.write_values.ready_in_tab"),
         "ready" => tr!("ui.write_values.ready"),
+        "changed_in_tab" => tr!("ui.write_values.changed_in_tab"),
         "unchanged" => tr!("ui.write_values.unchanged"),
         "left_out" => tr!("ui.write_values.left_out"),
         "saved" => tr!("ui.write_values.saved"),
@@ -379,7 +412,30 @@ fn why(row: &Value) -> Option<String> {
     let detail = row["detail"].as_str();
     let reason = row["reason"].as_str().filter(|reason| detail.is_none() || !SAID.contains(reason));
     let said: Vec<&str> = reason.into_iter().chain(detail).collect();
-    (!said.is_empty()).then(|| said.join(": "))
+    (!said.is_empty()).then(|| shown(&said.join(": ")))
+}
+
+/// A name as the window shows names: in the language's quotes.
+fn quoted(name: &str) -> String {
+    format("ui.write_values.name", &[("name", name)])
+}
+
+/// The command's own text as the window shows it: each pair of backticks around a name as the language's quotes.
+fn shown(text: &str) -> String {
+    let parts: Vec<&str> = text.split('`').collect();
+    let mut out = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        // A part after an odd backtick is a name when another backtick closes it; a lone one stays as it is.
+        match (i % 2 == 1, i + 1 < parts.len()) {
+            (true, true) => out.push_str(&quoted(part)),
+            (true, false) => {
+                out.push('`');
+                out.push_str(part);
+            }
+            (false, _) => out.push_str(part),
+        }
+    }
+    out
 }
 
 /// A file as a row names it: its name.
@@ -389,16 +445,16 @@ fn file_name(path: &str) -> String {
 
 /// A placement as a row names it: its component, and the file that holds it when that is not this design.
 fn placement(p: &Value) -> String {
-    let name = std::format!("`{}`", p["name"].as_str().unwrap_or_default());
+    let name = quoted(p["name"].as_str().unwrap_or_default());
     match p["in"].as_str() {
-        Some(file) => format("ui.write_values.held_in", &[("component", &name), ("file", &std::format!("`{}`", file_name(file)))]),
+        Some(file) => format("ui.write_values.held_in", &[("component", &name), ("file", &quoted(&file_name(file)))]),
         None => name,
     }
 }
 
-/// Values as a row gives them: "`width` 100 mm, `depth` 3 mm".
+/// Values as a row gives them: "“width” 100 mm, “depth” 3 mm".
 fn values(values: &Value) -> String {
-    let each = values.as_object().into_iter().flatten().map(|(name, value)| std::format!("`{name}` {}", value.as_str().unwrap_or_default()));
+    let each = values.as_object().into_iter().flatten().map(|(name, value)| std::format!("{} {}", quoted(name), value.as_str().unwrap_or_default()));
     each.collect::<Vec<_>>().join(", ")
 }
 
@@ -424,6 +480,22 @@ fn chosen_side(form: &Form, row: &Value) -> Option<usize> {
     sides.iter().position(|side| on_side(side, placements).any(|p| p["component"] == c["component"] && p.get("in") == c.get("in")))
 }
 
+/// The placements the values a row writes come from: with no sides every placement that asks something, with a side chosen its
+/// placements; none with sides and no choice, which show them, nor for a row that writes no value.
+fn asked_by(row: &Value) -> Option<String> {
+    let placements = row["placements"].as_array().map_or(&[][..], Vec::as_slice);
+    let sides = row["sides"].as_array().map_or(&[][..], Vec::as_slice);
+    if row["changes"].as_array().is_none_or(Vec::is_empty) {
+        return None;
+    }
+    let who: Vec<String> = match row["chosen"].as_u64().and_then(|k| sides.get(usize::try_from(k).ok()?)) {
+        Some(side) => on_side(side, placements).map(placement).collect(),
+        None if sides.is_empty() => placements.iter().filter(|p| p["values"].as_object().is_some_and(|v| !v.is_empty())).map(placement).collect(),
+        None => return None,
+    };
+    (!who.is_empty()).then(|| format("ui.write_values.asked_by", &[("placements", &who.join(", "))]))
+}
+
 /// The sides of a row whose placements ask for different values: "leave it as it is", then each side with what it asks and its
 /// placements, the one chosen marked; then the placements a choice leaves asking for something else, and how to give them their own
 /// part; once the write is done, only those. The side picked and the choice it makes.
@@ -434,7 +506,7 @@ fn sides(ui: &mut egui::Ui, form: &Form, i: usize, row: &Value) -> Option<(Strin
     let mut picked = None;
     if !sides.is_empty() && !form.finished() {
         let chosen = chosen_side(form, row);
-        let file = std::format!("`{}`", file_name(path));
+        let file = quoted(&file_name(path));
         if ui_kit::list_picker(
             ui,
             &std::format!("write_values:side:{i}:leave"),
@@ -460,7 +532,7 @@ fn sides(ui: &mut egui::Ui, form: &Form, i: usize, row: &Value) -> Option<(Strin
     }
     if !still.is_empty() {
         let who: Vec<String> = still.iter().map(placement).collect();
-        let own = format("ui.write_values.own_values", &[("placements", &who.join(", ")), ("file", &std::format!("`{}`", file_name(path)))]);
+        let own = format("ui.write_values.own_values", &[("placements", &who.join(", ")), ("file", &quoted(&file_name(path)))]);
         ui_kit::text(ui, &own, ui_kit::Text::Hint("write_values_own_values"));
     }
     picked
@@ -484,7 +556,7 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) -> Option<(String, Option<Value>)> {
         ui.push_id(i, |ui| {
             let state = match only_records {
                 true => tr!("ui.write_values.records_change"),
-                false => state_text(row["state"].as_str().unwrap_or_default()),
+                false => state_text(row["state"].as_str().unwrap_or_default(), row["tab"] == true),
             };
             let label = std::format!("{name}: {state}");
             if choosable {
@@ -501,10 +573,8 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) -> Option<(String, Option<Value>)> {
             } else {
                 ui_kit::text(ui, &label, ui_kit::Text::NameCell(false));
             }
-            for p in placements.iter().filter(|p| p["in"].is_string()) {
-                let file = std::format!("`{}`", file_name(p["in"].as_str().unwrap_or_default()));
-                let held = format("ui.write_values.held_in", &[("component", p["name"].as_str().unwrap_or_default()), ("file", &file)]);
-                ui_kit::text(ui, &held, ui_kit::Text::Hint("write_values_held_in"));
+            if let Some(by) = asked_by(row) {
+                ui_kit::text(ui, &by, ui_kit::Text::Hint("write_values_asked_by"));
             }
             for change in row["changes"].as_array().into_iter().flatten() {
                 let [name, old, new] = ["name", "old", "new"].map(|key| change[key].as_str());
@@ -512,7 +582,7 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) -> Option<(String, Option<Value>)> {
                 ui_kit::text(ui, &change, ui_kit::Text::Value("write_values_change", false));
             }
             if !records.is_empty() {
-                let files: Vec<String> = records.iter().filter_map(Value::as_str).map(|f| std::format!("`{}`", file_name(f))).collect();
+                let files: Vec<String> = records.iter().filter_map(Value::as_str).map(|f| quoted(&file_name(f))).collect();
                 let taken = format("ui.write_values.records", &[("files", &files.join(", "))]);
                 ui_kit::text(ui, &taken, ui_kit::Text::Hint("write_values_records"));
             }
@@ -529,7 +599,7 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) -> Option<(String, Option<Value>)> {
     let shown: BTreeSet<&str> =
         form.files().iter().filter(|r| r["sides"].as_array().is_some_and(|s| !s.is_empty())).filter_map(|r| r["path"].as_str()).collect();
     for (k, file) in form.choices.keys().filter(|file| !shown.contains(file.as_str())).enumerate() {
-        let leave = format("ui.write_values.leave", &[("file", &std::format!("`{}`", file_name(file)))]);
+        let leave = format("ui.write_values.leave", &[("file", &quoted(&file_name(file)))]);
         if ui_kit::list_picker(ui, &std::format!("write_values:unshown:{k}"), &leave, false).clicked() {
             picked = Some((file.clone(), None));
         }

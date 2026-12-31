@@ -66,7 +66,9 @@ mod write_values;
 pub use parameters::link_facts;
 pub(super) use parameters::read_document;
 pub(crate) use parameters::{drive_links, follow_command, forget_kept, mark_links_reconciled, reading_links_in, take_drive_report};
-pub use write_values::{Caller as LinkValuesCaller, Plan as LinkValuesPlan};
+pub use write_values::{
+    Caller as LinkValuesCaller, Plan as LinkValuesPlan, TabEdit as LinkValuesEdit, TabSnapshot as LinkValuesTab, adopt_link_values,
+};
 
 #[cfg(test)]
 #[path = "component_relink_tests.rs"]
@@ -248,8 +250,9 @@ pub static COMMANDS: &[CommandSpec] = &[
              unchanged, or left_out with the first reason in a fixed order; returns preview, a token; preview: that token, with the same \
              component and files — saves each ready file as file.save does (its previous version kept as <file>.bak) and records the read \
              in this design's links, one undo step; Undo does not take a file back; a token that no longer matches writes nothing and \
-             returns the new preview (committed: false) → preview, committed, files [{path, placements, state, changes, reason, detail, \
-             backup, sides, chosen, still_differ}]",
+             returns the new preview (committed: false); a file open in another tab is left out, unless the window gives this call that \
+             tab, which then gets its values there (changed_in_tab, not saved) → preview, committed, files [{path, placements, state, \
+             changes, reason, detail, backup, tab, sides, chosen, still_differ}]",
         ),
     CommandSpec::new("component.link_parameters", "Link Parameters", crate::checked!("component.link_parameters", parameters::link_parameters))
         .icon("chain")
