@@ -1,5 +1,5 @@
 //! Contract and result types for `component.write_link_values` in `cmd/component_write_values.rs`: the values the open design passes,
-//! written into the design files it links directly.
+//! written into the design files it links, at every level.
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -11,17 +11,18 @@ fn component<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ComponentRef>, D:
     component_key(d, "component")
 }
 
-/// Preview (`dry_run: true`), or write (`preview`), the values this design passes into the design files it links directly. Each file is
-/// saved as `file.save` saves it, keeping the version it replaces as `<file>.bak`. Undo in this design does not take a file back.
+/// Preview (`dry_run: true`), or write (`preview`), the values this design passes into the design files it links, and those they pass
+/// into the files they link, at every level. Each file is saved as `file.save` saves it, keeping the version it replaces as `<file>.bak`,
+/// before the files that link it; each of those is saved holding it as it is saved. Undo in this design does not take a file back.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, extend("anyOf" = [{"required": ["dry_run"]}, {"required": ["preview"]}]))]
 pub struct WriteLinkValuesParams {
-    /// Only the file this linked component links, by id or name. Every placement of that file in this design still counts. Left out:
-    /// every file.
+    /// Only the file this linked component links, and every file below it, by id or name. Every placement of a chosen file still counts,
+    /// whoever holds it. Left out: every file.
     #[serde(default, deserialize_with = "component")]
     #[schemars(with = "Option<ComponentRef>")]
     pub component: Option<ComponentRef>,
-    /// Only these files, as they are linked or as whole paths. Left out: every file.
+    /// Only these files, as this design links them or as whole paths: any file read at any level. Left out: every file.
     #[serde(default)]
     pub files: Option<Vec<String>>,
     /// Only work out what would be written: the rows, and the `preview` token that writes them.
@@ -40,7 +41,8 @@ pub struct WriteLinkValuesResult {
     pub preview: Option<String>,
     /// Whether a write was carried out (each file then ends as its row says).
     pub committed: bool,
-    /// One row per file, in path order.
+    /// One row per file a link passes values to, or that holds a record of a file with a row: every file that links another before it,
+    /// then in path order.
     pub files: Vec<WriteFileRow>,
     /// Why nothing was written, when a write was asked for and `committed` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,16 +52,20 @@ pub struct WriteLinkValuesResult {
     pub param_warnings: Vec<String>,
 }
 
-/// One design file this design links directly, with every placement of it.
+/// One design file this design links at some level, with every placement of it.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct WriteFileRow {
     /// The file.
     pub path: String,
-    /// Each linked component of this design that links it, and the values it passes.
+    /// Each linked component that links it, in this design or in a file, and the values it passes.
     pub placements: Vec<WritePlacement>,
     pub state: WriteState,
     /// Each value written, as the file holds it and as it is passed (`ready` and `saved`).
     pub changes: Vec<WriteChange>,
+    /// The files written whose record in this one the write brings up to date (`ready` and `saved`): a file with no value of its own to
+    /// write is written for these alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<String>,
     /// Why it is left out (`left_out`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<WriteReason>,
@@ -76,6 +82,9 @@ pub struct WriteFileRow {
 pub struct WritePlacement {
     pub component: u64,
     pub name: String,
+    /// The file of the design that holds it; none: this design.
+    #[serde(rename = "in", default, skip_serializing_if = "Option::is_none")]
+    pub held_in: Option<String>,
     /// The values it passes, by parameter name, each as text in the parameter's unit.
     pub values: BTreeMap<String, String>,
 }
@@ -112,7 +121,8 @@ pub enum WriteState {
 pub enum WriteReason {
     /// It cannot be read.
     Unreadable,
-    /// A link to it kept its bodies: what it passes now is not what its bodies have.
+    /// A link to it kept its bodies: what it passes now is not what its bodies have; or it is in a loop of links, or deeper than linked
+    /// designs drive each other.
     KeptBodies,
     /// It changed since the link read it, or the link has no record of what it read: Update Links first.
     NotAsRead,
@@ -122,11 +132,13 @@ pub enum WriteReason {
     Newer,
     /// It is signed: not written yet.
     Signed,
-    /// It or its backup is open in a tab, or its backup is a file that this design, the file itself or another file this design passes
-    /// values to links.
+    /// It or its backup is open in a tab, or its backup is a file that this design or another file read here links.
     OpenInTab,
     /// A link to it selects a configuration.
     Configuration,
+    /// A file that holds a record of it is not written (`detail` names it and its first cause): it would hold a record of bytes that are
+    /// not on disk.
+    OwnerNotWritten,
     /// Two of its placements ask for different values.
     Conflict,
     /// It is outside `component` or `files`.
@@ -135,4 +147,6 @@ pub enum WriteReason {
     DoesNotRebuild,
     /// A passed parameter would not hold the passed value in the saved file.
     NotAsPassed,
+    /// During a write: a file it holds a record of was not saved (`detail` names it and what happened), so it is not saved either.
+    ChildNotWritten,
 }

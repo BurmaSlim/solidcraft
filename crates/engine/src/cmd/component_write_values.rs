@@ -1,10 +1,14 @@
-//! Write Values to Design (`component.write_link_values`): the values this design passes to the design files it links directly, written
-//! into those files, so that each opens on its own at the values this design gives it.
+//! Write Values to Design (`component.write_link_values`): the values this design passes to the design files it links, and those they
+//! pass to the files they link, at every level, written into those files, so that each opens on its own at the values it is given.
 //!
-//! [`prepare`] changes nothing. It reads, in two passes: first every fact about every file and every placement of it, with no early
-//! return; then only the files that no fact stops are prepared in memory at the new values. [`decide`] works out each file's row from
-//! those facts alone; it reads nothing. [`publish`] decides nothing and reads no linked file: it compares what prepare saw with what is
-//! there now, saves each `ready` file's prepared bytes as `file.save` saves them, and records the reads. A preview is prepare alone; a
+//! [`prepare`] changes nothing. It reads every design file this design reaches through design links, each once, with no early return
+//! ([`read_all`]); then, every file that links another before it, it works out what each placement asks from the design that holds it as
+//! that design will be written, and prepares in memory at the new values the files that no fact stops ([`prepare_each`]). [`decide`] works
+//! out the write set and each file's row from those facts alone; it reads nothing. The bytes of the files in the set are made last, each
+//! file before the files that link it, each of those holding it as it is saved ([`make_bytes`]); a file whose bytes can't be made is a
+//! fact, and the set is worked out again. [`publish`] decides nothing and reads no linked file: it compares what prepare saw with what is
+//! there now, saves each `ready` file's prepared bytes as `file.save` saves them, each before the files that link it, and records the
+//! reads; a file whose save fails or that Cancel comes before stops the files that hold a record of it ([`stop_recorders`]). A preview is prepare alone; a
 //! write prepares again, and writes nothing unless the token of what it found is the token of the preview it was given. A caller that kept
 //! a preview's plan ([`Session::preview_link_values`]) may offer it to that write ([`Session::offer_link_values`]), which then doesn't
 //! prepare again while everything the plan was worked out from is as it was.
@@ -21,18 +25,20 @@ use solidcraft_io::design_lock::{self, FileStamp};
 
 use super::super::design_link::{absolute, compared, link_paths, real_file, resolve};
 use super::super::file;
-use super::parameters::{collect_kept, link_facts, settable, with_own_report, without_drive};
+use super::parameters::{MAX_DEPTH, collect_kept, hold_as_written, link_facts_in, settable, with_own_report, without_drive};
 use crate::params::bad;
 use crate::schema::component_write_values::{WriteChange, WriteFileRow, WriteLinkValuesResult, WritePlacement, WriteReason, WriteState};
 use crate::{EngineError, Result, Session};
 
 const CMD: &str = "component.write_link_values";
 
-/// What is known of one placement of a file: a linked component of this design that links it.
+/// What is known of one placement of a file: a linked component, of this design or of a file read here, that links it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PlacementFacts {
     pub component: u64,
     pub name: String,
+    /// The file of the design that holds it; `None`: this design.
+    pub owner: Option<String>,
     /// The name it links the file by, whole.
     pub linked: String,
     /// Why it can't read the file whatever the file holds: its name is refused, or its linked bodies are gone.
@@ -44,13 +50,16 @@ pub(super) struct PlacementFacts {
     /// Its name is not the file's own resolved path (a symbolic link on the way).
     pub named_otherwise: bool,
     pub configuration: bool,
-    /// What it asks the file for: the values it passes (`DesignLink::parameters`), none when it passes none ([`Document::link_passes_values`]).
+    /// What it asks the file for: the values it passes (`DesignLink::parameters`), none when it passes none
+    /// ([`Document::link_passes_values`]), in the design that holds it as that design is written.
     pub asked: BTreeMap<String, String>,
+    /// Its link keeps a fingerprint of the file, which replacing the file changes: the design that holds it is written with the file.
+    pub records: bool,
     /// The values its build of the file applies (`DesignLink::parameters`), a generator's too, which it does not ask.
     pub builds_with: BTreeMap<String, String>,
 }
 
-/// What is known of one file this design links directly. `path` is its real one, for comparing; a refused name is given as it is.
+/// What is known of one design file read here. `path` is its real one, for comparing; a refused name is given as it is.
 #[derive(Clone, Debug, Default)]
 pub(super) struct FileFacts {
     pub path: String,
@@ -82,6 +91,11 @@ pub(super) struct FileFacts {
     pub text: BTreeSet<String>,
     /// What preparing it at the new values gave; `None`: not prepared.
     pub prepared: Option<Prepared>,
+    /// Why it is left out whatever it holds: it is in a loop of links, or deeper than linked designs drive each other.
+    pub chain: Option<String>,
+    /// Why it is not written, found once the write set was worked out: its bytes can't be made, or a file that records it can't hold it
+    /// as it is saved.
+    pub late: Option<Reason>,
 }
 
 /// A file prepared in memory at the new values.
@@ -130,18 +144,18 @@ fn reasons_before_preparing(f: &FileFacts) -> Vec<Reason> {
     if let Some(why) = f.unreadable.clone().or_else(|| first(&|p| p.refused.clone())) {
         r.push((WriteReason::Unreadable, why));
     }
-    if let Some(why) = first(&|p| p.kept.as_ref().map(|why| format!("{} keeps its bodies: {why}", p.name))) {
+    if let Some(why) = first(&|p| p.kept.as_ref().map(|why| format!("{} keeps its bodies: {why}", who(p)))).or_else(|| f.chain.clone()) {
         r.push((WriteReason::KeptBodies, why));
     }
     let not_as_read = |p: &PlacementFacts| match p.as_read {
         Some(true) => None,
-        Some(false) => Some(format!("it changed since {} read it: run Update Links before writing values", p.name)),
-        None => Some(format!("{} has no record of what it read from it: run Update Links before writing values", p.name)),
+        Some(false) => Some(format!("it changed since {} read it: run Update Links before writing values", who(p))),
+        None => Some(format!("{} has no record of what it read from it: run Update Links before writing values", who(p))),
     };
     if let Some(why) = first(&not_as_read) {
         r.push((WriteReason::NotAsRead, why));
     }
-    if let Some(why) = first(&|p| p.named_otherwise.then(|| format!("{} links it as {}, through a symbolic link", p.name, p.linked))) {
+    if let Some(why) = first(&|p| p.named_otherwise.then(|| format!("{} links it as {}, through a symbolic link", who(p), p.linked))) {
         r.push((WriteReason::NamedOtherwise, why));
     }
     if f.newer {
@@ -157,13 +171,13 @@ fn reasons_before_preparing(f: &FileFacts) -> Vec<Reason> {
         let name = backup.file_name().unwrap_or_default().to_string_lossy();
         r.push((WriteReason::OpenInTab, format!("its backup `{name}` is a file {who}")));
     }
-    if let Some(why) = first(&|p| p.configuration.then(|| format!("{} selects a configuration", p.name))) {
+    if let Some(why) = first(&|p| p.configuration.then(|| format!("{} selects a configuration", who(p)))) {
         r.push((WriteReason::Configuration, why));
     }
     let conflicts = conflicts(f);
     if !conflicts.is_empty() {
         let said = |name: &&String| {
-            let each = f.placements.iter().filter_map(|p| Some(format!("{} {}", p.name, p.asked.get(*name)?)));
+            let each = f.placements.iter().filter_map(|p| Some(format!("{} {}", who(p), p.asked.get(*name)?)));
             format!("`{name}`: {}", each.collect::<Vec<_>>().join(", "))
         };
         r.push((
@@ -182,9 +196,22 @@ pub(super) fn needs_preparing(f: &FileFacts) -> bool {
     reasons_before_preparing(f).is_empty() && !changes(f).is_empty()
 }
 
-/// Every reason `f` is left out: each one stops it.
+/// A placement as a reason says it: its component, and the file that holds it when that is not this design.
+fn who(p: &PlacementFacts) -> String {
+    match &p.owner {
+        None => p.name.clone(),
+        Some(owner) => format!("{} in `{}`", p.name, file_name(owner)),
+    }
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(|| path.to_owned(), |name| name.to_string_lossy().into_owned())
+}
+
+/// Every reason of its own `f` is left out for: each one stops it.
 fn reasons(f: &FileFacts) -> Vec<Reason> {
     let mut r = reasons_before_preparing(f);
+    r.extend(f.late.clone());
     let writes = !changes(f).is_empty();
     // A file with nothing to write holds its own values; one with values to write holds what preparing it gave.
     let held = match (&f.prepared, writes) {
@@ -218,23 +245,143 @@ fn reasons(f: &FileFacts) -> Vec<Reason> {
     r
 }
 
-/// Each file's row, from its facts alone, in path order.
-pub(super) fn decide(facts: &[FileFacts]) -> Vec<WriteFileRow> {
-    let mut rows: Vec<WriteFileRow> = facts.iter().map(row).collect();
-    rows.sort_by(|a, b| a.path.cmp(&b.path));
-    rows
+/// The files read, as the records they hold of each other: for each file, the files that record it and the files it records (by index),
+/// and an order that puts every file that links another before it, ties by path, the files in a loop of links last.
+struct Graph {
+    recorders: Vec<Vec<usize>>,
+    records: Vec<Vec<usize>>,
+    order: Vec<usize>,
 }
 
-fn row(f: &FileFacts) -> WriteFileRow {
-    let placements = f.placements.iter().map(|p| WritePlacement { component: p.component, name: p.name.clone(), values: p.asked.clone() }).collect();
-    let (state, changes, reason, detail) = match reasons(f).into_iter().min() {
-        Some((reason, why)) => (WriteState::LeftOut, Vec::new(), Some(reason), Some(why)),
-        None => match changes(f) {
-            changes if changes.is_empty() => (WriteState::Unchanged, changes, None, None),
-            changes => (WriteState::Ready, changes, None, None),
-        },
-    };
-    WriteFileRow { path: f.path.clone(), placements, state, changes, reason, detail, backup: None }
+impl Graph {
+    fn of(facts: &[FileFacts]) -> Graph {
+        let index: BTreeMap<&str, usize> = facts.iter().enumerate().map(|(i, f)| (f.path.as_str(), i)).collect();
+        let n = facts.len();
+        let (mut recorders, mut records) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+        let (mut links, mut owners) = (vec![BTreeSet::new(); n], vec![0usize; n]);
+        for (child, f) in facts.iter().enumerate() {
+            for p in &f.placements {
+                let Some(&owner) = p.owner.as_deref().and_then(|o| index.get(o)) else { continue };
+                if owner != child && links[owner].insert(child) {
+                    owners[child] += 1;
+                }
+                if p.records && !recorders[child].contains(&owner) {
+                    recorders[child].push(owner);
+                    records[owner].push(child);
+                }
+            }
+        }
+        let mut ready: BTreeSet<(&str, usize)> = (0..n).filter(|i| owners[*i] == 0).map(|i| (facts[i].path.as_str(), i)).collect();
+        let mut order = Vec::with_capacity(n);
+        while let Some((_, i)) = ready.pop_first() {
+            order.push(i);
+            for &child in &links[i] {
+                owners[child] -= 1;
+                if owners[child] == 0 {
+                    ready.insert((facts[child].path.as_str(), child));
+                }
+            }
+        }
+        let placed: BTreeSet<usize> = order.iter().copied().collect();
+        let mut rest: Vec<usize> = (0..n).filter(|i| !placed.contains(i)).collect();
+        rest.sort_by(|a, b| facts[*a].path.cmp(&facts[*b].path));
+        order.extend(rest);
+        Graph { recorders, records, order }
+    }
+
+    /// The largest set of files in which each file has no reason of its own (`stopped`), has something to write (a value: `writes`, or
+    /// a file it records in the set), and has every file that records it in the set; this design counts as in it. Each condition only
+    /// fails as files leave the set, so taking out, until none is taken out, every file that fails one gives the largest.
+    fn largest(&self, stopped: &[bool], writes: &[bool]) -> Vec<bool> {
+        let mut set: Vec<bool> = stopped.iter().map(|stopped| !stopped).collect();
+        let fails = |set: &[bool], i: usize| !(writes[i] || self.records[i].iter().any(|&c| set[c])) || self.recorders[i].iter().any(|&r| !set[r]);
+        while let Some(i) = (0..set.len()).find(|&i| set[i] && fails(&set, i)) {
+            set[i] = false;
+        }
+        set
+    }
+
+    /// Every file that records `i`, through every level.
+    fn above(&self, i: usize) -> BTreeSet<usize> {
+        let (mut above, mut todo) = (BTreeSet::new(), vec![i]);
+        while let Some(at) = todo.pop() {
+            todo.extend(self.recorders[at].iter().copied().filter(|&r| above.insert(r)));
+        }
+        above
+    }
+}
+
+/// Each file's row, from its facts alone, every file that links another before it. A file is written when it is in the write set
+/// ([`Graph::largest`]). One that is not, and has no reason of its own before `owner_not_written` in the order, is `owner_not_written`
+/// when a file that records it is stopped and it would be written were every file above it free and its own later reasons set aside;
+/// the reason names that file and the first cause above it.
+pub(super) fn decide(facts: &[FileFacts]) -> Vec<WriteFileRow> {
+    let graph = Graph::of(facts);
+    let n = facts.len();
+    let own: Vec<Vec<Reason>> = facts.iter().map(reasons).collect();
+    let early = |i: usize| own[i].iter().any(|(r, _)| *r < WriteReason::OwnerNotWritten);
+    let stopped: Vec<bool> = own.iter().map(|r| !r.is_empty()).collect();
+    let writes: Vec<bool> = facts.iter().map(|f| !changes(f).is_empty()).collect();
+    let set = graph.largest(&stopped, &writes);
+    // Owners first: which file stops each one, and the first cause it is said with. A file in a loop of links has a reason of its own,
+    // so it stops the files it records from the start; the files below one come after it again on the second time round.
+    let said = |i: usize, why: &str| format!("`{}`: {why}", file_name(&facts[i].path));
+    let mut by_owner: Vec<Option<Reason>> = vec![None; n];
+    let mut cause: Vec<Option<String>> = (0..n).map(|i| own[i].iter().min().map(|(_, why)| said(i, why))).collect();
+    for &i in graph.order.iter().chain(&graph.order) {
+        by_owner[i] = None;
+        let blocked = |r: &usize| cause[*r].is_some();
+        let first = graph.recorders[i].iter().filter(|r| blocked(r)).min_by(|a, b| facts[**a].path.cmp(&facts[**b].path)).copied();
+        if let Some(owner) = first.filter(|_| !set[i] && !early(i)) {
+            let mut freed = stopped.clone();
+            for a in graph.above(i).into_iter().chain([i]) {
+                freed[a] = false;
+            }
+            if graph.largest(&freed, &writes)[i] {
+                let said =
+                    format!("`{}`, which links it, is not written: {}", file_name(&facts[owner].path), cause[owner].clone().unwrap_or_default());
+                by_owner[i] = Some((WriteReason::OwnerNotWritten, said));
+            }
+        }
+        cause[i] = match own[i].iter().chain(&by_owner[i]).min() {
+            Some((WriteReason::OwnerNotWritten, _)) => first.and_then(|owner| cause[owner].clone()),
+            Some((_, why)) => Some(said(i, why)),
+            None => None,
+        };
+    }
+    // A file a link passes values to has a row, and so has every file that records a file with a row.
+    let mut row: Vec<bool> = facts.iter().map(|f| f.placements.iter().any(|p| !p.asked.is_empty())).collect();
+    while let Some(i) = (0..n).find(|&i| !row[i] && graph.records[i].iter().any(|&c| row[c])) {
+        row[i] = true;
+    }
+    let rows = graph.order.iter().copied().filter(|&i| row[i]);
+    rows.map(|i| {
+        let f = &facts[i];
+        let placements = f
+            .placements
+            .iter()
+            .map(|p| WritePlacement { component: p.component, name: p.name.clone(), held_in: p.owner.clone(), values: p.asked.clone() })
+            .collect();
+        let mut row = WriteFileRow {
+            path: f.path.clone(),
+            placements,
+            state: WriteState::Unchanged,
+            changes: Vec::new(),
+            records: Vec::new(),
+            reason: None,
+            detail: None,
+            backup: None,
+        };
+        if set[i] {
+            row.state = WriteState::Ready;
+            row.changes = changes(f);
+            row.records = graph.records[i].iter().filter(|&&c| set[c]).map(|&c| facts[c].path.clone()).collect();
+        } else if let Some((reason, why)) = own[i].iter().chain(&by_owner[i]).min() {
+            (row.state, row.reason, row.detail) = (WriteState::LeftOut, Some(*reason), Some(why.clone()));
+        }
+        row
+    })
+    .collect()
 }
 
 /// A name, as the file it leads to.
@@ -251,6 +398,10 @@ enum Named {
 fn refused(own: Option<&str>, name: &str) -> Option<String> {
     let whole = absolute(&resolve(own, name)).display().to_string();
     asked_of(Path::new(&whole));
+    #[cfg(test)]
+    if REFUSE.with(|r| r.borrow().as_ref().is_some_and(|(by, file)| own.is_some_and(|o| o.ends_with(by.as_str())) && name.ends_with(file.as_str()))) {
+        return Some("a test's refusal".into());
+    }
     let checked = solidcraft_io::vfs::design_path_refusal(name, own).map_or(Ok(()), |_| solidcraft_io::vfs::check_design_path(name, own));
     checked.and_then(|()| solidcraft_io::vfs::check_design_path(&whole, own)).err().map(|e| e.to_string())
 }
@@ -321,17 +472,28 @@ impl Request {
         Ok(Request { component, files, given })
     }
 
-    /// A refused name chooses nothing.
-    fn chooses(&self, file: &Named, placements: &[Placement]) -> bool {
-        self.component.is_none_or(|c| placements.iter().any(|p| p.component == c))
-            && self.files.as_ref().is_none_or(|files| matches!(file, Named::File(_)) && files.contains(file))
+    /// Whether `file` is chosen; `below`: it is the file of the chosen component or below it. A refused name chooses nothing.
+    fn chooses(&self, file: &Named, below: bool) -> bool {
+        (self.component.is_none() || below) && self.files.as_ref().is_none_or(|files| matches!(file, Named::File(_)) && files.contains(file))
     }
 }
 
-/// One direct link of this design to a design file, before its file is read.
-struct Placement<'a> {
+/// A design file read here.
+struct Node {
+    named: Named,
+    read: Option<Read>,
+    /// Its design as read, without its model.
+    doc: Option<Document>,
+    /// It prepared at the new values.
+    prepared: Option<Session>,
+}
+
+/// A design link of this design (`owner` `None`) or of a file read here to a design file (`child` `None`: this design's own file).
+struct Edge {
+    owner: Option<usize>,
     component: u64,
-    link: &'a DesignLink,
+    child: Option<usize>,
+    /// Its name, whole.
     whole: PathBuf,
     refused: Option<String>,
     named_otherwise: bool,
@@ -354,6 +516,8 @@ struct Save {
     digest: String,
     /// The digest of the design they hold ([`content`]), which the token binds.
     content: String,
+    /// Its bodies as it is saved, for this design's placements of it.
+    bodies: Option<super::Linked>,
 }
 
 /// What a preview shows and a write carries out, with what it was worked out from.
@@ -438,7 +602,7 @@ fn going<T>(_: &T) -> bool {
 fn prepare(s: &Session, request: &Request) -> Option<Plan> {
     // Taken before anything is read.
     let (tabs, preferences) = (s.open_designs.files(), Preferences::of(s));
-    let (facts, mut saves) = gather(s, request, &tabs);
+    let (facts, mut saves, stamps) = gather(s, request, &tabs);
     let files: Vec<_> = decide(&facts)
         .into_iter()
         .map(|row| {
@@ -454,80 +618,120 @@ fn prepare(s: &Session, request: &Request) -> Option<Plan> {
     let token = DesignLink::file_digest(&serde_json::to_vec(&bound).unwrap_or_default());
     cancel_before(usize::MAX);
     let (doc, path, request) = (s.doc.clone(), s.path.clone(), request.given.clone());
-    let stamps = facts.iter().filter_map(|f| f.seen.clone()).collect();
     let plan = Plan { files, token, request, doc, design, path, tabs, preferences, stamps };
     (!solidcraft_doc::progress::cancelled()).then_some(plan)
 }
 
-/// Every fact about every file this design links directly and every placement of it, then the saves of the files no fact stops, prepared
-/// at the new values. Reads files; writes none.
-fn gather(s: &Session, request: &Request, tabs: &[String]) -> (Vec<FileFacts>, BTreeMap<String, Save>) {
-    let own_path = s.path.as_deref();
-    let mut by_file: BTreeMap<Named, Vec<Placement>> = BTreeMap::new();
-    for (component, link) in s.doc.links.iter().filter(|(_, l)| l.is_design() && !l.path.is_empty()).take_while(going) {
-        // What the name refuses is known from its text and the design, before the disk is asked anything about it; a placement whose
-        // linked bodies are gone still names its file.
-        let (file, whole) = (named(own_path, &link.path), absolute(&resolve(own_path, &link.path)));
-        let gone = !matches!(s.doc.feature(link.feature).filter(|f| f.component == *component).map(|f| &f.kind), Some(FeatureKind::Import { .. }));
-        let refused = refused(own_path, &link.path)
-            .or_else(|| gone.then(|| format!("its linked bodies (feature {}) are gone; break the link or insert the design again", link.feature)));
-        let named_otherwise = matches!(&file, Named::File(real) if *real != compared(&whole));
-        by_file.entry(file).or_default().push(Placement { component: *component, link, whole, refused, named_otherwise });
+/// Every fact about every design file this design reaches and every placement of it, and the saves of the files written, made at the
+/// new values with the records of the files they record; with every stamp taken. Reads files; writes none.
+fn gather(s: &Session, request: &Request, tabs: &[String]) -> (Vec<FileFacts>, BTreeMap<String, Save>, Vec<(String, Option<FileStamp>)>) {
+    // This design's own file is never one of its rows (a design saved over a file it links): a link to it from a file closes a loop.
+    let own = s.path.as_deref().and_then(opened_file);
+    let open = tabs.iter().take_while(going).filter_map(|name| opened_file(name)).chain(own.clone()).collect();
+    let (mut nodes, mut facts, edges, mut stamps) = read_all(s, &open, own.as_ref());
+    stamps.extend(facts.iter().filter_map(|f| f.seen.clone()));
+    let linked = link_paths(&s.doc).take_while(going).filter_map(|path| linked_file(s.path.as_deref(), path)).collect();
+    let order = chains(&edges, &mut facts, own.as_deref());
+    // The files of the chosen component: its file and every file below it.
+    let mut below = vec![request.component.is_none(); facts.len()];
+    let mut todo: Vec<usize> = edges.iter().filter(|e| e.owner.is_none() && Some(e.component) == request.component).filter_map(|e| e.child).collect();
+    while let Some(at) = todo.pop() {
+        if !std::mem::replace(&mut below[at], true) {
+            todo.extend(edges.iter().filter(|e| e.owner == Some(at)).filter_map(|e| e.child));
+        }
     }
-    // This design's own file is never one of its rows (a design saved over a file it links).
-    let own = own_path.and_then(opened_file);
-    if let Some(own) = &own {
-        by_file.remove(&Named::File(own.clone()));
+    for ((f, node), below) in facts.iter_mut().zip(&nodes).zip(below) {
+        f.chosen = request.chooses(&node.named, below);
     }
-    let open = tabs.iter().take_while(going).filter_map(|name| opened_file(name)).chain(own).collect();
-    let linked = link_paths(&s.doc).take_while(going).filter_map(|path| linked_file(own_path, path)).collect();
-    // A file is written when a link passes it values; every link to it is then one of its placements.
-    by_file.retain(|_, placements| placements.iter().any(|p| s.doc.link_passes_values(p.component)));
-    let facts = |(file, placements): (&Named, &Vec<Placement>)| file_facts(s, request, &open, file, placements);
-    let (mut facts, reads): (Vec<_>, Vec<_>) = by_file.iter().take_while(going).map(facts).unzip();
+    prepare_each(s, &mut nodes, &mut facts, &edges, &order);
     name_backups(&linked, &mut facts);
-    let mut saves = BTreeMap::new();
-    for (f, read) in facts.iter_mut().zip(&reads).filter(|(f, _)| needs_preparing(f)).take_while(going) {
-        let Some(read) = read else { continue };
-        let (prepared, save) = prepare_file(read, &changes(f), &builds(f), s.validation());
-        f.prepared = Some(prepared);
-        saves.extend(save.map(|save| (f.path.clone(), save)));
-    }
-    (facts, saves)
+    let saves = make_bytes(s, &mut nodes, &mut facts, &edges, &order);
+    (facts, saves, stamps)
 }
 
-/// Who names each file's backup, which its save replaces, among every design read here: this design (`design`: the files its links and
-/// its drawings' sources lead to), the file itself, then the other files in path order, whatever their rows; each name as the design
-/// that holds it makes it whole. Names are compared, so a file reached under another name (a link to it, another spelling) is not found,
-/// and a font file a sketch text reads is not asked. A design further down is read only by a rebuild, and is not asked.
-fn name_backups(design: &BTreeSet<String>, facts: &mut [FileFacts]) {
-    let names: Vec<(String, BTreeSet<String>)> = facts.iter().map(|f| (f.path.clone(), f.names.clone())).collect();
-    for f in facts.iter_mut() {
-        let Some(backup) = &f.backup else { continue };
-        let by = |(path, _): &&(String, BTreeSet<String>)| match path == &f.path {
-            true => "it links itself".to_string(),
-            false => format!("`{}` links", Path::new(path).file_name().unwrap_or_default().to_string_lossy()),
-        };
-        let other = names.iter().filter(|(_, names)| names.contains(backup)).min_by_key(|(path, _)| *path != f.path);
-        f.backup_named = design.contains(backup).then(|| "this design links".to_string()).or_else(|| other.as_ref().map(by));
+/// Every design file this design reaches through design links, also through links that pass no values, each read once by its real path,
+/// stamped just before; and each link. A file that can't be read has no links. The STEP and importer files the designs link are stamped:
+/// a design saved without their bodies reads them back when it is opened.
+fn read_all(s: &Session, open: &BTreeSet<String>, own: Option<&String>) -> (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<(String, Option<FileStamp>)>) {
+    let (mut nodes, mut facts, mut edges, mut stamps): (Vec<Node>, Vec<FileFacts>, Vec<Edge>, Vec<_>) = Default::default();
+    // A file is one node by its real path, whatever refuses one of its names: a refusal is its placement's.
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut todo: Vec<Option<usize>> = vec![None];
+    while let Some(owner) = todo.pop() {
+        if !going(&owner) {
+            break;
+        }
+        let from = owner.map(|o| facts[o].path.clone()).or_else(|| s.path.clone());
+        let Some(doc) = owner.map_or(Some(&*s.doc), |o| nodes[o].doc.as_ref()) else { continue };
+        let mut followed = Vec::new();
+        for (component, link) in doc.links.iter().filter(|(_, l)| !l.path.is_empty()).take_while(going) {
+            if !link.is_design() {
+                if refused(from.as_deref(), &link.path).is_none() {
+                    let whole = absolute(&resolve(from.as_deref(), &link.path)).display().to_string();
+                    stamps.push((whole.clone(), stamp(&whole)));
+                }
+                continue;
+            }
+            // What the name refuses is known from its text and the design, before the disk is asked anything about it; a placement
+            // whose linked bodies are gone still names its file.
+            let gone = !matches!(doc.feature(link.feature).filter(|f| f.component == *component).map(|f| &f.kind), Some(FeatureKind::Import { .. }));
+            followed.push((*component, link.path.clone(), link.feature, gone));
+        }
+        for (component, name, feature, gone) in followed.into_iter().take_while(going) {
+            let from = from.as_deref();
+            let (file, whole) = (named(from, &name), absolute(&resolve(from, &name)));
+            let refused = refused(from, &name)
+                .or_else(|| gone.then(|| format!("its linked bodies (feature {feature}) are gone; break the link or insert the design again")));
+            let named_otherwise = matches!(&file, Named::File(real) if *real != compared(&whole));
+            let child = match &file {
+                Named::File(path) if Some(path) == own => {
+                    if owner.is_none() {
+                        continue;
+                    }
+                    stamps.push((whole.display().to_string(), stamp(&whole.display().to_string())));
+                    None
+                }
+                Named::File(path) | Named::Refused(path) => Some(match index.get(path) {
+                    // Read now through a name that is not refused, when every name before it was.
+                    Some(&at) if matches!(file, Named::File(_)) && matches!(nodes[at].named, Named::Refused(_)) => {
+                        (nodes[at], facts[at]) = read_node(open, &file, &whole, from);
+                        todo.push(Some(at));
+                        at
+                    }
+                    Some(&at) => at,
+                    None => {
+                        let (node, f) = read_node(open, &file, &whole, from);
+                        index.insert(path.clone(), nodes.len());
+                        todo.push(Some(nodes.len()));
+                        nodes.push(node);
+                        facts.push(f);
+                        nodes.len() - 1
+                    }
+                }),
+            };
+            edges.push(Edge { owner, component, child, whole, refused, named_otherwise });
+        }
     }
+    (nodes, facts, edges, stamps)
 }
 
-/// The facts of one file, from one read of it, and that read (its stamp taken just before). `open`: the files of the tabs and this design's.
-fn file_facts(s: &Session, request: &Request, open: &BTreeSet<String>, file: &Named, placements: &[Placement]) -> (FileFacts, Option<Read>) {
+/// The facts of one file, from one read of it through `whole`, the name the design at `from` links it by (its stamp taken just before),
+/// and that read. `open`: the files of the tabs and this design's.
+fn read_node(open: &BTreeSet<String>, file: &Named, whole: &Path, from: Option<&str>) -> (Node, FileFacts) {
     let path = match file {
         Named::File(path) | Named::Refused(path) => path.clone(),
     };
-    // A refused name is never read, whatever else names it.
-    let reader = match file {
-        Named::File(_) => placements.iter().find(|p| !p.named_otherwise).or(placements.first()),
-        Named::Refused(_) => None,
-    };
-    let seen = reader.map(|p| p.whole.display().to_string()).map(|name| {
+    // A refused name is never read.
+    let reads = matches!(file, Named::File(_));
+    let seen = reads.then(|| {
+        let name = whole.display().to_string();
         let then = stamp(&name);
         (name, then)
     });
-    let read = reader.inspect(|p| asked_of(&p.whole)).map(|p| super::read_link(&p.whole, s.path.as_deref(), false).map_err(|e| e.to_string()));
+    let read = reads.then(|| {
+        asked_of(whole);
+        super::read_link(whole, from, false).map_err(|e| e.to_string())
+    });
     let bytes = read.as_ref().and_then(|read| read.as_ref().ok());
     let digest = bytes.map(|bytes| DesignLink::file_digest(bytes));
     let doc = bytes.map(|bytes| super::read_document(Path::new(&path), bytes, false).map(|(doc, _)| doc).map_err(|e| e.to_string()));
@@ -537,30 +741,15 @@ fn file_facts(s: &Session, request: &Request, open: &BTreeSet<String>, file: &Na
     };
     let doc = doc.and_then(std::result::Result::ok);
     let disk = seen.as_ref().and_then(|(_, then)| *then);
-    let mut f = FileFacts { chosen: request.chooses(file, placements), digest, seen, ..FileFacts::default() };
+    let mut f = FileFacts { digest, seen, ..FileFacts::default() };
     // A write replaces the file and its backup.
-    if matches!(file, Named::File(_)) {
+    if reads {
         let backup = real(&solidcraft_io::backup_path(Path::new(&path)));
         f.in_tab = open.contains(&path) || open.contains(&backup);
         f.backup = Some(backup);
         // Its own links and its drawings' sources, as it names them.
         let names = |doc: &Document| link_paths(doc).filter_map(|name| linked_file(Some(&path), name)).collect();
         f.names = doc.as_ref().map(names).unwrap_or_default();
-    }
-    for p in placements {
-        let as_read = p.link.file_sha256.as_ref().map(|_| bytes.is_some_and(|bytes| super::link_holds(p.link, bytes)));
-        f.placements.push(PlacementFacts {
-            component: p.component,
-            name: s.doc.components.iter().find(|c| c.id == p.component).map_or_else(|| p.component.to_string(), |c| c.name.clone()),
-            linked: p.whole.display().to_string(),
-            refused: p.refused.clone(),
-            kept: kept(s, p.link, as_read, unreadable.as_deref(), doc.as_ref()),
-            as_read,
-            named_otherwise: p.named_otherwise,
-            configuration: p.link.configuration.is_some(),
-            asked: if s.doc.link_passes_values(p.component) { p.link.parameters.clone() } else { Default::default() },
-            builds_with: p.link.parameters.clone(),
-        });
     }
     if let Some(doc) = &doc {
         f.newer = doc.newer_file.is_some() || doc.drawings.iter().any(|drawing| drawing.newer_file.is_some());
@@ -582,8 +771,156 @@ fn file_facts(s: &Session, request: &Request, open: &BTreeSet<String>, file: &Na
         f.text.extend(doc.text_params.iter().map(|t| t.name.clone()));
     }
     (f.path, f.unreadable) = (path, unreadable);
-    let read = reader.zip(read.and_then(std::result::Result::ok)).map(|(p, bytes)| Read { file: p.whole.clone(), bytes, disk });
-    (f, read)
+    let read = read.and_then(std::result::Result::ok).map(|bytes| Read { file: whole.to_path_buf(), bytes, disk });
+    (Node { named: file.clone(), read, doc, prepared: None }, f)
+}
+
+/// Marks each file in a loop of links (one that links a file that links it back, at any level, this design's own file too) and each file
+/// deeper below this design than linked designs drive each other ([`MAX_DEPTH`]), with the drive's words; and gives an order that puts
+/// every file that links another before it, the files in a loop last. The level of a file is its longest chain of links from this design.
+fn chains(edges: &[Edge], facts: &mut [FileFacts], own: Option<&str>) -> Vec<usize> {
+    let n = facts.len();
+    // `n` stands for this design.
+    let mut out: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    for e in edges {
+        out[e.owner.unwrap_or(n)].push(e.child.unwrap_or(n));
+    }
+    let names: Vec<String> = facts.iter().map(|f| file_name(&f.path)).chain([own.map_or_else(|| "this design".to_owned(), file_name)]).collect();
+    let mut looped = vec![false; n];
+    for start in 0..n {
+        // The shortest way back from `start` to itself or to this design, which reaches every file.
+        let mut from: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut todo = std::collections::VecDeque::from([start]);
+        let mut back = None;
+        while let Some(at) = todo.pop_front() {
+            if let Some(&end) = out[at].iter().find(|&&c| c == start || c == n) {
+                back = Some((at, end));
+                break;
+            }
+            for &c in &out[at] {
+                if c != start && !from.contains_key(&c) {
+                    from.insert(c, at);
+                    todo.push_back(c);
+                }
+            }
+        }
+        let Some((mut at, end)) = back else { continue };
+        let mut way = vec![end, at];
+        while at != start {
+            at = from[&at];
+            way.push(at);
+        }
+        if end == n {
+            way.push(n);
+        }
+        way.reverse();
+        looped[start] = true;
+        let way: Vec<String> = way.into_iter().map(|at| format!("`{}`", names[at])).collect();
+        facts[start].chain = Some(format!("its design links back to one that links it ({})", way.join(" → ")));
+    }
+    // Owners first over the links outside loops, each file's level the longest chain to it.
+    let mut owners = vec![0usize; n];
+    for e in edges.iter().filter(|e| e.owner.is_some_and(|o| !looped[o])) {
+        if let Some(c) = e.child.filter(|&c| !looped[c] && Some(c) != e.owner) {
+            owners[c] += 1;
+        }
+    }
+    let mut level = vec![0u32; n];
+    let mut ready: Vec<usize> = (0..n).filter(|&i| !looped[i] && owners[i] == 0).collect();
+    for e in edges.iter().filter(|e| e.owner.is_none()) {
+        if let Some(c) = e.child {
+            level[c] = 1;
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    while let Some(at) = ready.pop() {
+        order.push(at);
+        for e in edges.iter().filter(|e| e.owner == Some(at)) {
+            let Some(c) = e.child.filter(|&c| !looped[c] && c != at) else { continue };
+            level[c] = level[c].max(level[at].saturating_add(1));
+            owners[c] -= 1;
+            if owners[c] == 0 {
+                ready.push(c);
+            }
+        }
+    }
+    for (f, level) in facts.iter_mut().zip(&level) {
+        if *level > MAX_DEPTH && f.chain.is_none() {
+            f.chain = Some(format!("linked designs drive each other more than {MAX_DEPTH} deep: check that no design links one that links it back"));
+        }
+    }
+    let placed: BTreeSet<usize> = order.iter().copied().collect();
+    order.extend((0..n).filter(|i| !placed.contains(i)));
+    order
+}
+
+/// Every file that links another before it: each placement's facts, what it asks taken from the design that holds it as that design
+/// will be written (prepared at its new values, else as read), then the file prepared at its new values when nothing stops it and every
+/// file that records it may still be written.
+fn prepare_each(s: &Session, nodes: &mut [Node], facts: &mut [FileFacts], edges: &[Edge], order: &[usize]) {
+    let mut possible = vec![false; facts.len()];
+    for &at in order.iter().take_while(going) {
+        let placed: Vec<(&Edge, PlacementFacts)> =
+            edges.iter().filter(|e| e.child == Some(at)).filter_map(|e| Some((e, placement_facts(s, nodes, facts, e, at)?))).collect();
+        let free = placed.iter().all(|(e, p)| !p.records || e.owner.is_none_or(|o| possible[o]));
+        let f = &mut facts[at];
+        f.placements = placed.into_iter().map(|(_, p)| p).collect();
+        if needs_preparing(f)
+            && free
+            && let Some(read) = &nodes[at].read
+        {
+            let (prepared, session) = prepare_file(read, &changes(f), &builds(f), s.validation());
+            f.prepared = Some(prepared);
+            nodes[at].prepared = session;
+        }
+        possible[at] = free && reasons_before_preparing(f).is_empty() && f.prepared.as_ref().is_none_or(|p| p.fails.is_none());
+    }
+}
+
+/// The facts of the placement `e` of the file `at`, from the design that holds it as that design will be written.
+fn placement_facts(s: &Session, nodes: &[Node], facts: &[FileFacts], e: &Edge, at: usize) -> Option<PlacementFacts> {
+    let owner: &Document = match e.owner {
+        None => &s.doc,
+        Some(o) => nodes[o].prepared.as_ref().map(|s| &*s.doc).or(nodes[o].doc.as_ref())?,
+    };
+    let link = owner.links.get(&e.component)?;
+    let (node, f) = (&nodes[at], &facts[at]);
+    let bytes = node.read.as_ref().map(|read| &read.bytes);
+    let as_read = link.file_sha256.as_ref().map(|_| bytes.is_some_and(|bytes| super::link_holds(link, bytes)));
+    let records = link.file_sha256.is_some();
+    // A link that keeps its design's components takes a change to the file only by Update Links, which builds them again.
+    let tree = (link.tree.is_some() && records).then(|| "it keeps its design's components, which only Update Links takes in".to_owned());
+    Some(PlacementFacts {
+        component: e.component,
+        name: owner.components.iter().find(|c| c.id == e.component).map_or_else(|| e.component.to_string(), |c| c.name.clone()),
+        owner: e.owner.map(|o| facts[o].path.clone()),
+        linked: e.whole.display().to_string(),
+        refused: e.refused.clone(),
+        kept: kept(owner, link, as_read, f.unreadable.as_deref(), node.doc.as_ref()).or(tree),
+        as_read,
+        named_otherwise: e.named_otherwise,
+        configuration: link.configuration.is_some(),
+        asked: if owner.link_passes_values(e.component) { link.parameters.clone() } else { Default::default() },
+        builds_with: link.parameters.clone(),
+        records,
+    })
+}
+
+/// Who names each file's backup, which its save replaces, among every design read here: this design (`design`: the files its links and
+/// its drawings' sources lead to), the file itself, then the other files in path order, whatever their rows; each name as the design
+/// that holds it makes it whole. Names are compared, so a file reached under another name (a link to it, another spelling) is not found,
+/// and a font file a sketch text reads is not asked.
+fn name_backups(design: &BTreeSet<String>, facts: &mut [FileFacts]) {
+    let names: Vec<(String, BTreeSet<String>)> = facts.iter().map(|f| (f.path.clone(), f.names.clone())).collect();
+    for f in facts.iter_mut() {
+        let Some(backup) = &f.backup else { continue };
+        let by = |(path, _): &&(String, BTreeSet<String>)| match path == &f.path {
+            true => "it links itself".to_string(),
+            false => format!("`{}` links", Path::new(path).file_name().unwrap_or_default().to_string_lossy()),
+        };
+        let other = names.iter().filter(|(_, names)| names.contains(backup)).min_by_key(|(path, _)| *path != f.path);
+        f.backup_named = design.contains(backup).then(|| "this design links".to_string()).or_else(|| other.as_ref().map(by));
+    }
 }
 
 /// Whether the design file `bytes` carries signature records (only a container can), valid or not.
@@ -591,9 +928,10 @@ fn signed(bytes: &[u8]) -> bool {
     solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(bytes)).is_ok_and(|reader| reader.has_provenance())
 }
 
-/// Why `link`'s bodies were not made with the values it passes now, in the words a value edit has for it; `None` when they were. A link
-/// that keeps no list of its design's parameters (an older one) is compared with the ones in `doc`, its file as read.
-fn kept(s: &Session, link: &DesignLink, as_read: Option<bool>, unreadable: Option<&str>, doc: Option<&Document>) -> Option<String> {
+/// Why `link`, held by the design `owner`, does not have bodies made with the values it passes now, in the words a value edit has for
+/// it; `None` when it does. A link that keeps no list of its design's parameters (an older one) is compared with the ones in `doc`, its
+/// file as read.
+fn kept(owner: &Document, link: &DesignLink, as_read: Option<bool>, unreadable: Option<&str>, doc: Option<&Document>) -> Option<String> {
     let seen = match (unreadable, as_read) {
         (Some(_), _) => FileSeen::Missing,
         (None, Some(true)) => FileSeen::Current,
@@ -604,7 +942,7 @@ fn kept(s: &Session, link: &DesignLink, as_read: Option<bool>, unreadable: Optio
     if let Some(doc) = doc.filter(|_| link.parameter_units.is_empty() && seen == FileSeen::Current) {
         link.parameter_units = doc.params.iter().filter(|p| settable(doc, p)).map(|p| (p.name.clone(), p.unit.clone())).collect();
     }
-    let facts = link_facts(s, &link, seen);
+    let facts = link_facts_in(owner, &link, seen);
     if facts.passes_other_values == Ok(false) && !facts.new_match {
         return None;
     }
@@ -614,6 +952,25 @@ fn kept(s: &Session, link: &DesignLink, as_read: Option<bool>, unreadable: Optio
         BodiesReason::FileChanged => "its file changed since this design last read it; Update Links takes in the change".into(),
         BodiesReason::Expression(why) => why,
         BodiesReason::OtherValues | BodiesReason::NewMatch => "its bodies were made with other values than this design passes it now".into(),
+    })
+}
+
+/// `read` opened as `doc.open` opens it: what its read-back said, or a feature that fails, is why it is not written.
+fn opened(read: &Read, validation: solidcraft_kernel::Validation) -> std::result::Result<Session, String> {
+    asked_of(&read.file);
+    let (session, said) =
+        file::opened_from_bytes(&read.file.display().to_string(), &read.bytes, read.disk, validation, true).map_err(|e| e.to_string())?;
+    if let Some(said) = said.first() {
+        return Err(format!("{said}: run Update Links in it before writing values"));
+    }
+    failing(&session).map_or(Ok(session), Err)
+}
+
+/// The first feature of `s` that fails, said.
+fn failing(s: &Session) -> Option<String> {
+    s.model.results.iter().find_map(|r| {
+        let name = s.doc.feature(r.id).map_or_else(|| r.id.to_string(), |f| f.name.clone());
+        Some(format!("feature {name} fails: {}", r.error.as_ref()?))
     })
 }
 
@@ -667,30 +1024,25 @@ fn value_differs(a: &Document, b: &Document) -> Option<String> {
     numbers.or_else(texts).cloned()
 }
 
-/// `read` prepared in memory at the values `changes` gives it, as `file.save` would then write it.
+/// `read` prepared in memory at the values `changes` gives it.
 fn prepare_file(
     read: &Read,
     changes: &[WriteChange],
     builds: &[(Vec<(String, String)>, bool)],
     validation: solidcraft_kernel::Validation,
-) -> (Prepared, Option<Save>) {
-    asked_of(&read.file);
-    let path = read.file.display().to_string();
-    let mut session = match file::opened_from_bytes(&path, &read.bytes, read.disk, validation, true) {
+) -> (Prepared, Option<Session>) {
+    let mut session = match opened(read, validation) {
         Ok(session) => session,
-        Err(e) => return (Prepared { fails: Some(e.to_string()), ..Prepared::default() }, None),
+        Err(why) => return (Prepared { fails: Some(why), ..Prepared::default() }, None),
     };
     let set: serde_json::Map<String, Value> = changes.iter().map(|c| (c.name.clone(), Value::String(c.new.clone()))).collect();
     let (changed, kept) =
         collect_kept(|| with_own_report(|| crate::frames::apart(|| session.execute("parameters.change", &json!({"changes": set})))));
-    let failing = session.model.results.iter().find_map(|r| {
-        let name = session.doc.feature(r.id).map_or_else(|| r.id.to_string(), |f| f.name.clone());
-        Some(format!("feature {name} fails: {}", r.error.as_ref()?))
-    });
     let refused = || builds_differently(&session.doc, builds);
     // A link builds only a design with a solid body: the file's own edit can suppress its last one (a rule that reads a value changed).
-    let bodiless = || super::session_bodies(&session, &path, false, false).err().map(|e| e.to_string());
-    let fails = changed.err().map(|e| e.to_string()).or_else(|| kept.into_iter().next()).or(failing).or_else(bodiless).or_else(refused);
+    let bodiless = || super::session_bodies(&session, &read.file.display().to_string(), false, false).err().map(|e| e.to_string());
+    let fails =
+        changed.err().map(|e| e.to_string()).or_else(|| kept.into_iter().next()).or_else(|| failing(&session)).or_else(bodiless).or_else(refused);
     let evaluated = session.doc.own_parameter_values();
     #[cfg(test)]
     assert!(!PANIC_PREPARING.with(std::cell::Cell::get), "a test's panic");
@@ -698,24 +1050,276 @@ fn prepare_file(
     if ALTER_PREPARED.with(std::cell::Cell::get) {
         session.doc_mut().name.push('2');
     }
-    let container = solidcraft_io::is_design_container(&read.bytes);
-    let made = match fails {
-        Some(why) => Err(why),
-        None => file::save_bytes(&mut session, &path, container).map_err(|e| e.to_string()).and_then(|encoded| {
-            unbuilt(&path, &encoded.bytes, validation).map_or(Ok(()), Err)?;
-            let content = content(&encoded.bytes, container).map_err(|e| e.to_string())?;
-            Ok(Save { digest: super::digest_kept(&encoded.bytes), file: path, session, container, encoded, content })
-        }),
-    };
-    match made {
-        Ok(save) => (Prepared { fails: None, evaluated }, Some(save)),
-        Err(why) => (Prepared { fails: Some(why), evaluated }, None),
+    let session = fails.is_none().then_some(session);
+    (Prepared { fails, evaluated }, session)
+}
+
+/// The saves of the files in the write set, each file before the files that record it: its design (prepared, or opened as read when it
+/// only has records to write), holding each file it records as that file is saved ([`hold_as_written`]), then its bytes. A file whose
+/// bytes can't be made gets that as a fact (`late`), and the set is worked out again from the start; each time one more file leaves it,
+/// so this ends.
+fn make_bytes(s: &Session, nodes: &mut [Node], facts: &mut [FileFacts], edges: &[Edge], order: &[usize]) -> BTreeMap<String, Save> {
+    let index: BTreeMap<String, usize> = facts.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+    // Each prepared design as prepared, which a round after a late fact starts from again.
+    let base: Vec<Option<Arc<Document>>> = nodes.iter().map(|n| n.prepared.as_ref().map(|s| s.doc.clone())).collect();
+    loop {
+        let set: BTreeSet<usize> =
+            decide(facts).into_iter().filter(|row| row.state == WriteState::Ready).filter_map(|row| index.get(&row.path).copied()).collect();
+        let mut saves: BTreeMap<usize, Save> = BTreeMap::new();
+        let mut late = None;
+        for &at in order.iter().rev().filter(|at| set.contains(at)) {
+            if !going(&at) {
+                return BTreeMap::new();
+            }
+            match save_of(s, nodes, facts, edges, &base, &saves, &set, at) {
+                Ok(save) => {
+                    saves.insert(at, save);
+                }
+                Err(not) => {
+                    late = Some(not);
+                    break;
+                }
+            }
+        }
+        if late.is_none() {
+            late = held_here(s, facts, order, &saves);
+        }
+        match late {
+            Some((at, reason)) => {
+                facts[at].late = Some(reason);
+                // The prepared designs go back, to start again from.
+                for (done, save) in saves {
+                    if facts[done].prepared.is_some() {
+                        nodes[done].prepared = Some(save.session);
+                    }
+                }
+            }
+            None => return saves.into_iter().map(|(at, save)| (facts[at].path.clone(), save)).collect(),
+        }
     }
+}
+
+/// The save of the file `at` in the write set `set`, once every file it records there is in `saves`; or the file that is not written
+/// (`at`, or a file it records that it can't hold as that file is saved, [`taken_only`]) and why. What is saved is the design compared.
+#[allow(clippy::too_many_arguments)]
+fn save_of(
+    s: &Session,
+    nodes: &mut [Node],
+    facts: &[FileFacts],
+    edges: &[Edge],
+    base: &[Option<Arc<Document>>],
+    saves: &BTreeMap<usize, Save>,
+    set: &BTreeSet<usize>,
+    at: usize,
+) -> std::result::Result<Save, (usize, Reason)> {
+    let rebuilds = |why: String| (at, (WriteReason::DoesNotRebuild, why));
+    let read = nodes[at].read.as_ref().ok_or_else(|| rebuilds("it was not read".to_owned()))?;
+    let mut session = match nodes[at].prepared.take() {
+        Some(mut session) => {
+            if let Some(base) = base[at].as_ref().filter(|base| !Arc::ptr_eq(base, &session.doc)) {
+                session.doc = base.clone();
+                session.refresh();
+            }
+            session
+        }
+        None => opened(read, s.validation()).map_err(rebuilds)?,
+    };
+    let path = read.file.display().to_string();
+    let container = solidcraft_io::is_design_container(&read.bytes);
+    let written: Vec<_> = edges
+        .iter()
+        .filter(|e| e.owner == Some(at))
+        .filter_map(|e| {
+            let child = e.child.filter(|c| set.contains(c))?;
+            let save = saves.get(&child)?;
+            Some((child, (e.component, e.whole.clone(), copy(save.bodies.as_ref()?), save.digest.clone(), save.session.doc.clone())))
+        })
+        .collect();
+    let who = format!("`{}`", file_name(&facts[at].path));
+    let made = take_in(&mut session, written, &who)
+        .and_then(|()| failing(&session).map_or(Ok(()), |why| Err(rebuilds(why))))
+        // As each placement builds it, a file saved only to record a written child too.
+        .and_then(|()| builds_differently(&session.doc, &builds(&facts[at])).map_or(Ok(()), |why| Err(rebuilds(why))))
+        .and_then(|()| file::save_bytes(&mut session, &path, container).map_err(|e| rebuilds(e.to_string())))
+        .and_then(|encoded| Ok((content(&encoded.bytes, container).map_err(|e| rebuilds(e.to_string()))?, encoded)))
+        .and_then(|made| {
+            let compared = crate::as_saved(&session.doc, &session.visibility, &session.dimension_values);
+            read_back(&path, &made.1.bytes, &compared).map_or(Ok(made), |why| Err(rebuilds(why)))
+        })
+        .and_then(|made| unbuilt(&path, &made.1.bytes, s.validation()).map_or(Ok(made), |why| Err(rebuilds(why))))
+        .and_then(|made| {
+            // Its bodies as it is saved, for the designs that record it.
+            let recorded = facts[at].placements.iter().any(|p| p.records);
+            let bodies = recorded.then(|| super::session_bodies(&session, &path, false, false).map(|(b, _)| b)).transpose();
+            Ok((made, bodies.map_err(|e| rebuilds(e.to_string()))?))
+        });
+    match made {
+        Ok(((content, encoded), bodies)) => {
+            Ok(Save { digest: super::digest_kept(&encoded.bytes), file: path, session, container, encoded, content, bodies })
+        }
+        Err(not) => {
+            // A prepared design goes back, to start again from.
+            if facts[at].prepared.is_some() {
+                nodes[at].prepared = Some(session);
+            }
+            Err(not)
+        }
+    }
+}
+
+/// `s` (`who`) takes in each written file of `written` (by its node: the link's component, its file, its bodies as saved, the digest
+/// and design of its bytes), one after another, each compared with `s` just before it ([`taken_only`]): the first that changes
+/// anything else is not written, and why. A taking that fails is `s`'s own failure (`None` for this design).
+type Written = (usize, (u64, PathBuf, super::Linked, String, Arc<Document>));
+
+fn take_in(s: &mut Session, written: Vec<Written>, who: &str) -> std::result::Result<(), (usize, Reason)> {
+    // Compared as saved: the design with what the session keeps beside it (hidden items, the last good dimension values).
+    let saved = |s: &Session| match crate::as_saved(&s.doc, &s.visibility, &s.dimension_values) {
+        std::borrow::Cow::Borrowed(_) => s.doc.clone(),
+        std::borrow::Cow::Owned(doc) => Arc::new(doc),
+    };
+    for (child, taken) in written {
+        let (before, comp) = (saved(s), taken.0);
+        hold_as_written(s, vec![taken]).map_err(|e| (child, (WriteReason::DoesNotRebuild, std::format!("{who} can't take it in: {e}"))))?;
+        if let Some(what) = taken_only(&before, &saved(s), comp) {
+            let said = std::format!(
+                "{who} can't hold it as it is saved: taking in its new bodies would change {what} in {who}; Update Links there takes such a change in"
+            );
+            return Err((child, (WriteReason::KeptBodies, said)));
+        }
+    }
+    Ok(())
+}
+
+/// This design takes in, on a copy, each saved file it records, compared as a file's owner is ([`take_in`]); the first it can't hold
+/// as saved is not written, and why. Its own taking happens when they are saved ([`walk`]), from the same design.
+fn held_here(s: &Session, facts: &[FileFacts], order: &[usize], saves: &BTreeMap<usize, Save>) -> Option<(usize, Reason)> {
+    let mut here = s.scratch();
+    let written: Vec<Written> = order
+        .iter()
+        .rev()
+        .filter_map(|at| Some((*at, saves.get(at)?)))
+        .flat_map(|(at, save)| {
+            let mine = facts[at].placements.iter().filter(|p| p.owner.is_none() && p.records);
+            mine.filter_map(move |p| {
+                Some((at, (p.component, PathBuf::from(&save.file), copy(save.bodies.as_ref()?), save.digest.clone(), save.session.doc.clone())))
+            })
+        })
+        .collect();
+    take_in(&mut here, written, "this design").err()
+}
+
+/// What differs in `after`, the design `before` once its link of component `comp` took in its file, besides what may, each found by
+/// what the document itself says, never by a name: the geometry of the link's Import feature ([`links_import`], [`put_back_geometry`]:
+/// its STEP text and records; not its body or face names, nor any other field of it); a Mesh Import that did not exist; the link's
+/// record of its file. Compared by the document's own equality, with those put back as they were. A Mesh Import that existed may differ
+/// in nothing. `None`: nothing.
+fn taken_only(before: &Document, after: &Document, comp: u64) -> Option<String> {
+    let link = before.links.get(&comp)?;
+    let mut probe = after.clone();
+    if let Some(taken) = probe.links.get_mut(&comp) {
+        (taken.file_sha256, taken.parameter_source_values, taken.parameter_source_sha256) =
+            (link.file_sha256.clone(), link.parameter_source_values.clone(), link.parameter_source_sha256.clone());
+    }
+    if let Some(id) = links_import(before, comp, link) {
+        put_back_geometry(before, &mut probe, id);
+    }
+    let added = |f: &solidcraft_doc::Feature| before.feature(f.id).is_none() && matches!(f.kind, FeatureKind::MeshImport { .. });
+    if probe.features.iter().any(added) {
+        probe.features.retain(|f| !added(f));
+        (probe.next_id, probe.marker) = (before.next_id, before.marker);
+    }
+    (probe != *before).then(|| first_difference(before, &probe))
+}
+
+/// What the bytes saved at `path`, read back as a design (no model, no rebuild, no bodies read back), hold otherwise than `compared`,
+/// the design they were made from, as saved ([`crate::as_saved`]): the bytes are that design. Only what a save without linked bodies
+/// sets may differ, each found by what the document says (`leave_out_linked_bodies`): the geometry of the Import of each link with no
+/// importer that may leave its bodies out ([`leaves_out`]), emptied, and the document's `linked_bodies_left_out`. `None`: nothing.
+fn read_back(path: &str, bytes: &[u8], compared: &Document) -> Option<String> {
+    let mut doc = match super::read_document(Path::new(path), bytes, false) {
+        Ok((doc, _)) => doc,
+        Err(e) => return Some(e.to_string()),
+    };
+    super::resolve_design_links(&mut doc, Some(path));
+    let lean = std::mem::replace(&mut doc.linked_bodies_left_out, compared.linked_bodies_left_out);
+    for (comp, link) in compared.links.iter().filter(|(_, l)| l.importer.is_none()) {
+        if let Some(id) = leaves_out(compared, *comp, link, path) {
+            put_back_geometry(compared, &mut doc, id);
+        }
+    }
+    let what = (doc != *compared).then(|| first_difference(compared, &doc))?;
+    Some(match lean {
+        true => std::format!("its save without linked bodies would leave out {what}"),
+        false => std::format!("its saved bytes would hold {what} otherwise"),
+    })
+}
+
+/// The Import feature the link of component `comp` names, when the document says it is that link's: an Import feature in the link's own
+/// component, which no other link names (a feature two links name is nobody's). The one answer both comparisons use ([`taken_only`],
+/// [`read_back`]).
+fn links_import(doc: &Document, comp: u64, link: &DesignLink) -> Option<u64> {
+    let named_once = |id: u64| doc.links.values().filter(|l| l.feature == id).count() == 1;
+    doc.feature(link.feature).filter(|f| f.component == comp && matches!(f.kind, FeatureKind::Import { .. }) && named_once(f.id)).map(|f| f.id)
+}
+
+/// The link's Import ([`links_import`]) when a save without linked bodies at `path` may leave its bodies out: the link passes the
+/// encoder's own check that its file gives them back when the design is opened (`link_file_problem`, as `leave_out_linked_bodies`
+/// asks it).
+fn leaves_out(doc: &Document, comp: u64, link: &DesignLink, path: &str) -> Option<u64> {
+    links_import(doc, comp, link).filter(|_| super::link_file_problem(doc, comp, link, Some(path)).is_none())
+}
+
+/// The geometry of the Import feature `id` in `now` put back as `was` holds it: its STEP text and its records, the fields a taking sets
+/// (`take_bodies`, from the design's bodies) and a save without linked bodies empties (`leave_out_linked_bodies`). Every other field of
+/// it stays as `now` has it, to be compared.
+fn put_back_geometry(was: &Document, now: &mut Document, id: u64) {
+    let was = was.feature(id).map(|f| &f.kind);
+    if let (Some(FeatureKind::Import { step, records, .. }), Some(FeatureKind::Import { step: now_step, records: now_records, .. })) =
+        (was, now.feature_mut(id).map(|f| &mut f.kind))
+    {
+        (*now_step, *now_records) = (step.clone(), records.clone());
+    }
+}
+
+/// The first thing `after` holds otherwise than `before`, in words a user knows.
+fn first_difference(before: &Document, after: &Document) -> String {
+    let feature = |id: u64| after.feature(id);
+    let changed = before.features.iter().find(|f| feature(f.id).is_none_or(|now| now != *f));
+    match changed.map(|f| (f, feature(f.id))) {
+        Some((f, None)) => std::format!("its feature {}, which would be removed", f.name),
+        Some((f, Some(now))) if now.body_names != f.body_names => std::format!("the names of the bodies of {}", f.name),
+        Some((f, Some(now))) if now.link_faces != f.link_faces => std::format!("the names of the faces of {}", f.name),
+        Some((f, Some(_))) if matches!(f.kind, FeatureKind::MeshImport { .. }) => std::format!("a mesh ({})", f.name),
+        Some((f, Some(now))) if now.kind != f.kind => std::format!("the bodies of {}", f.name),
+        Some((f, Some(_))) => std::format!("its feature {}", f.name),
+        None if before.features.len() != after.features.len() => "its features".to_owned(),
+        None if before.materials != after.materials || before.user_materials != after.user_materials => "a material".to_owned(),
+        None if before.appearances != after.appearances => "a look".to_owned(),
+        None if before.configs != after.configs => "a rule or a configuration column".to_owned(),
+        None if before.timeline_groups != after.timeline_groups => "a timeline group".to_owned(),
+        None if before.links != after.links => "a link".to_owned(),
+        None => "something else of its own".to_owned(),
+    }
+}
+
+/// Another of `linked`, which each link that takes it holds on its own.
+fn copy(linked: &super::Linked) -> super::Linked {
+    let (name, step, faces, metadata, properties, meshes, notes) = linked;
+    let step = solidcraft_io::StepFeature {
+        name: step.name.clone(),
+        kind: step.kind.clone(),
+        body_names: step.body_names.clone(),
+        invisible: step.invisible.clone(),
+        warnings: step.warnings.clone(),
+        import: step.import.clone(),
+    };
+    (name.clone(), step, faces.clone(), metadata.clone(), properties.clone(), meshes.clone(), notes.clone())
 }
 
 /// Why the file in `bytes` does not build opened as opening it would, rebuilt from its features rather than the model of the copy kept open.
 fn unbuilt(path: &str, bytes: &[u8], validation: solidcraft_kernel::Validation) -> Option<String> {
-    let built = file::opened_from_bytes(path, bytes, None, validation, false).and_then(|s| super::session_bodies(&s, path, false, false));
+    let built = file::opened_from_bytes(path, bytes, None, validation, false).and_then(|(s, _)| super::session_bodies(&s, path, false, false));
     built.err().map(|e| format!("opened fresh from the bytes it would be written with, it does not build: {e}"))
 }
 
@@ -745,32 +1349,91 @@ fn publish(s: &mut Session, plan: Plan, preview: &str) -> Result<Option<std::res
     Ok(Some(Ok(without_drive(s, |s| walk(s, plan.files)))))
 }
 
-/// Cancel is asked for before each file after the first; a save already begun asks for itself.
+/// Save each `ready` file, every file before the files that record it, then put in this design, for each of its placements of a saved
+/// file, that file's bodies as it is saved and the record of its bytes. Cancel is asked for before each file after the first; a save
+/// already begun asks for itself. A file that is not saved stops the files that record it ([`stop_recorders`]); a file not saved that
+/// records one that was says so. The rows keep their order.
 fn walk(s: &mut Session, files: Vec<(WriteFileRow, Option<Save>)>) -> Vec<WriteFileRow> {
     let cancelled = solidcraft_doc::progress::cancelled;
-    let (mut done, mut begun) = (Vec::new(), false);
-    for (n, (mut row, save)) in files.into_iter().enumerate() {
-        if let Some(mut save) = save {
-            cancel_before(n + 1);
-            let stopped = std::mem::replace(&mut begun, true) && cancelled();
-            let saved = (!stopped).then(|| file::save_prepared(&mut save.session, &save.file, save.container, save.encoded));
-            match saved {
-                Some(Ok(_)) => {
-                    for placement in &row.placements {
-                        if let Some(link) = s.doc_mut().links.get_mut(&placement.component) {
-                            link.record_read(save.digest.clone(), Some(&save.session.doc));
+    let (mut rows, mut saves): (Vec<WriteFileRow>, Vec<Option<Save>>) = files.into_iter().unzip();
+    let (mut begun, mut held) = (false, Vec::new());
+    for at in children_first(&rows) {
+        if rows[at].state != WriteState::Ready {
+            continue;
+        }
+        let Some(mut save) = saves[at].take() else { continue };
+        cancel_before(at + 1);
+        let stopped = std::mem::replace(&mut begun, true) && cancelled();
+        let saved = (!stopped).then(|| match failed_save(&save.file) {
+            Some(e) => Err(e),
+            None => file::save_prepared(&mut save.session, &save.file, save.container, save.encoded),
+        });
+        match saved {
+            Some(Ok(_)) => {
+                let row = &mut rows[at];
+                for p in row.placements.iter().filter(|p| p.held_in.is_none()) {
+                    match &save.bodies {
+                        Some(bodies) => {
+                            held.push((p.component, PathBuf::from(&save.file), copy(bodies), save.digest.clone(), save.session.doc.clone()))
+                        }
+                        None => {
+                            if let Some(link) = s.doc_mut().links.get_mut(&p.component) {
+                                link.record_read(save.digest.clone(), Some(&save.session.doc));
+                            }
                         }
                     }
-                    row.state = WriteState::Saved;
-                    row.backup = Some(solidcraft_io::backup_path(Path::new(&save.file)).display().to_string());
                 }
-                Some(Err(e)) if !cancelled() => (row.state, row.detail) = (WriteState::Failed, Some(e.to_string())),
-                _ => row.state = WriteState::Cancelled,
+                row.state = WriteState::Saved;
+                row.backup = Some(solidcraft_io::backup_path(Path::new(&save.file)).display().to_string());
+            }
+            Some(Err(e)) if !cancelled() => {
+                (rows[at].state, rows[at].detail) = (WriteState::Failed, Some(e.to_string()));
+                stop_recorders(&mut rows, at, format!("its save failed: {e}"));
+            }
+            _ => {
+                rows[at].state = WriteState::Cancelled;
+                stop_recorders(&mut rows, at, "Cancel came before it".to_owned());
             }
         }
-        done.push(row);
     }
-    done
+    if let Err(e) = hold_as_written(s, held) {
+        log::warn!("{CMD}: the files were written, but this design could not take them in: {e}");
+    }
+    let saved: BTreeSet<String> = rows.iter().filter(|r| r.state == WriteState::Saved).map(|r| r.path.clone()).collect();
+    for row in rows.iter_mut().filter(|r| r.state != WriteState::Saved) {
+        let name = file_name(&row.path);
+        for child in row.records.iter().filter(|c| saved.contains(*c)) {
+            let said = format!("`{}` was saved before this stopped; Update Links in `{name}` takes it in", file_name(child));
+            row.detail = Some(row.detail.take().map_or_else(|| said.clone(), |was| format!("{was}. {said}")));
+        }
+    }
+    rows
+}
+
+/// The rows' places, each after every file it records, otherwise in the rows' order.
+fn children_first(rows: &[WriteFileRow]) -> Vec<usize> {
+    let mut done = vec![false; rows.len()];
+    let mut order = Vec::with_capacity(rows.len());
+    let waits = |i: usize, done: &[bool]| rows[i].records.iter().any(|c| rows.iter().zip(done).any(|(r, d)| &r.path == c && !d));
+    while let Some(i) = (0..rows.len()).find(|&i| !done[i] && !waits(i, &done)).or_else(|| (0..rows.len()).find(|&i| !done[i])) {
+        done[i] = true;
+        order.push(i);
+    }
+    order
+}
+
+/// The file of row `at` is not saved (`what` happened to it): every file still to be saved that records it, through every level, is not
+/// saved in this call either, since it would hold a record of bytes that are not on disk. A file that does not record it is saved as
+/// planned.
+fn stop_recorders(rows: &mut [WriteFileRow], at: usize, what: String) {
+    let (path, child) = (rows[at].path.clone(), file_name(&rows[at].path));
+    for i in 0..rows.len() {
+        if rows[i].state == WriteState::Ready && rows[i].records.contains(&path) {
+            let said = format!("`{child}` was not written: {what}");
+            (rows[i].state, rows[i].reason, rows[i].detail) = (WriteState::LeftOut, Some(WriteReason::ChildNotWritten), Some(said.clone()));
+            stop_recorders(rows, i, said);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -784,6 +1447,10 @@ thread_local! {
     /// Tests: Cancel comes, through the watched work's own progress, at this place: 0 as publishing starts, then as the walk
     /// reaches each row (`MAX`: once all is prepared).
     pub(super) static CANCEL_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Tests: the design whose path ends so refuses the name that ends so, as a server allowed from one design and not another.
+    pub(super) static REFUSE: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+    /// Tests: the save of the file of this name fails.
+    pub(super) static FAIL_SAVE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Tests: Cancel comes as the disk is asked for the file of this number; the files asked for.
     pub(super) static ASKED: std::cell::RefCell<(Option<usize>, Vec<PathBuf>)> = const { std::cell::RefCell::new((None, Vec::new())) };
 }
@@ -796,6 +1463,16 @@ fn cancel_before(place: usize) {
     {
         progress.cancel();
     }
+}
+
+/// Tests: the save of `file` fails.
+fn failed_save(file: &str) -> Option<EngineError> {
+    let _ = file;
+    #[cfg(test)]
+    if FAIL_SAVE.with(|f| f.borrow().as_deref() == Path::new(file).file_name().and_then(|n| n.to_str())) {
+        return Some(EngineError::Other("a test's save that fails".into()));
+    }
+    None
 }
 
 /// Tests: the disk is asked for `file`, by a prepare.

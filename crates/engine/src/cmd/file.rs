@@ -4032,14 +4032,15 @@ fn save_checks(s: &mut Session, path: &str, overwrite: bool) -> Result<(Option<S
 /// The design in `bytes`, read from `path` after `disk` was stamped, opened as `doc.open` opens it: the document and the model both from
 /// these bytes (the model when `cached`, otherwise rebuilt from its features), and the bodies of its links that the file was saved without
 /// read back from their files as they are now, under this thread's folders and servers. Its links are read again only when a value edit
-/// drives them. For a design with no signature.
+/// drives them. For a design with no signature. With it, what that read-back said: a link whose file is not read, can't be read or changed
+/// since the design was saved.
 pub(crate) fn opened_from_bytes(
     path: &str,
     bytes: &[u8],
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     validation: solidcraft_kernel::Validation,
     cached: bool,
-) -> Result<Session> {
+) -> Result<(Session, Vec<String>)> {
     let (mut doc, model) = super::component_link::read_document(std::path::Path::new(path), bytes, true)?;
     if let Some(stem) = default_name_for(&doc.name, path) {
         doc.name = stem;
@@ -4047,12 +4048,10 @@ pub(crate) fn opened_from_bytes(
     super::component_link::resolve_design_links(&mut doc, Some(path));
     // What could not be read back is said by its feature, which then fails.
     let all = super::component_link::LinkedRead::All;
-    for warning in super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, all) {
-        log::warn!("{path}: {warning}");
-    }
+    let said = super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, all);
     let mut s = Session::opened_validating(doc, model.as_ref().filter(|_| cached), validation).located_with(Some(path), None);
     s.disk = disk;
-    Ok(s)
+    Ok((s, said))
 }
 
 /// The bytes `file.save` would write for `s` to `path`, in the format the file has and at the level its save uses, made before anything

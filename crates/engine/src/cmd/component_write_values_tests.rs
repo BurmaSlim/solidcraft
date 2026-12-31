@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -243,6 +244,209 @@ fn every_file_and_its_reasons_decide_as_the_issues_list_says() {
             assert_eq!([&rows[1], &rows[2]].map(|r| (r.state, r.reason)), [a.expected(), b.expected()]);
         }
     }
+}
+
+/// One arrangement of files below a master, for the write set: file `i` is linked by the master when `master` has bit `i`, by file `j`
+/// (`j < i`) when `links` has bit `4 * j + i`; every link records its file. `values`: the files a link passes a value to write. `stops`:
+/// the files given a reason of their own; `early`: those whose reason comes before `owner_not_written` in the order (`signed`), the
+/// others' after it (`not_chosen`).
+#[derive(Clone, Copy, Debug)]
+struct Arrangement {
+    n: usize,
+    master: u32,
+    links: u32,
+    values: u32,
+    stops: u32,
+    early: u32,
+}
+
+impl Arrangement {
+    fn linked(&self, by: usize, i: usize) -> bool {
+        self.links & (1 << (4 * by + i)) != 0
+    }
+
+    fn recorders(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..i).filter(move |&by| self.linked(by, i))
+    }
+
+    fn records(&self, by: usize) -> impl Iterator<Item = usize> + '_ {
+        (by + 1..self.n).filter(move |&i| self.linked(by, i))
+    }
+
+    fn writes(&self, i: usize) -> bool {
+        self.values & (1 << i) != 0
+    }
+
+    /// Every file is reached from the master.
+    fn reached(&self) -> bool {
+        (0..self.n).all(|i| self.master & (1 << i) != 0 || self.recorders(i).next().is_some())
+    }
+
+    fn facts(&self) -> Vec<FileFacts> {
+        (0..self.n)
+            .map(|i| {
+                let ask = || match self.writes(i) {
+                    true => BTreeMap::from([("h".to_string(), "9 mm".to_string())]),
+                    false => BTreeMap::new(),
+                };
+                let placement = |owner: Option<usize>, component: u64| PlacementFacts {
+                    component,
+                    name: format!("P{component}"),
+                    owner: owner.map(|o| format!("f{o}.sc")),
+                    as_read: Some(true),
+                    records: true,
+                    asked: ask(),
+                    ..PlacementFacts::default()
+                };
+                let mut placements: Vec<_> = (self.master & (1 << i) != 0).then(|| placement(None, i as u64)).into_iter().collect();
+                placements.extend(self.recorders(i).map(|by| placement(Some(by), (10 * by + i) as u64)));
+                let mut f = FileFacts {
+                    path: format!("f{i}.sc"),
+                    placements,
+                    chosen: true,
+                    own: BTreeMap::from([("h".to_string(), "5 mm".to_string())]),
+                    writable: ["h".to_string()].into(),
+                    ..FileFacts::default()
+                };
+                if self.stops & (1 << i) != 0 {
+                    match self.early & (1 << i) != 0 {
+                        true => f.signed = true,
+                        false => f.chosen = false,
+                    }
+                }
+                if self.writes(i) && !f.signed && f.chosen {
+                    f.prepared = Some(Prepared { fails: None, evaluated: BTreeMap::from([("h".to_string(), "9 mm".to_string())]) });
+                }
+                f
+            })
+            .collect()
+    }
+
+    /// The largest set of files, found by trying every subset, in which each file has no reason of its own (except those `freed`), has
+    /// something to write (a value, or a file it records in the set), and has every file that records it in the set.
+    fn largest(&self, freed: u32) -> u32 {
+        let stopped = |i: usize| self.stops & (1 << i) != 0 && freed & (1 << i) == 0;
+        let meets = |set: u32| {
+            (0..self.n).filter(|i| set & (1 << i) != 0).all(|i| {
+                !stopped(i) && (self.writes(i) || self.records(i).any(|c| set & (1 << c) != 0)) && self.recorders(i).all(|r| set & (1 << r) != 0)
+            })
+        };
+        (0..1u32 << self.n).filter(|&set| meets(set)).max_by_key(|set| set.count_ones()).unwrap_or(0)
+    }
+
+    /// Whether file `i` is left out because a file that records it is stopped: with every file above it and its own later reasons set
+    /// aside, it would be written. Only a reason later than `owner_not_written` is set aside on `i` itself.
+    fn by_owner(&self, i: usize) -> bool {
+        let set = self.largest(0);
+        let early = self.stops & self.early & (1 << i) != 0;
+        let blocked = |r: usize| self.stops & (1 << r) != 0 || self.by_owner(r);
+        let mut above = 0u32;
+        let mut todo = vec![i];
+        while let Some(at) = todo.pop() {
+            for r in self.recorders(at) {
+                above |= 1 << r;
+                todo.push(r);
+            }
+        }
+        set & (1 << i) == 0 && !early && self.recorders(i).any(blocked) && self.largest(above | (1 << i)) & (1 << i) != 0
+    }
+
+    /// Each file's row, as the rule has it: written in the set; else its reason before `owner_not_written`, else that, else its later
+    /// reason; else unchanged. A file a link passes no value to has a row only when it records a file with one.
+    fn expected(&self) -> Vec<(String, WriteState, Option<WriteReason>)> {
+        let set = self.largest(0);
+        let mut row = self.values;
+        for _ in 0..self.n {
+            row |= (0..self.n).filter(|&i| self.records(i).any(|c| row & (1 << c) != 0)).fold(0, |r, i| r | (1 << i));
+        }
+        (0..self.n)
+            .filter(|i| row & (1 << i) != 0)
+            .map(|i| {
+                let stop = (self.stops & (1 << i) != 0).then_some(self.early & (1 << i) != 0);
+                let (state, reason) = match stop {
+                    _ if set & (1 << i) != 0 => (WriteState::Ready, None),
+                    Some(true) => (WriteState::LeftOut, Some(WriteReason::Signed)),
+                    _ if self.by_owner(i) => (WriteState::LeftOut, Some(WriteReason::OwnerNotWritten)),
+                    Some(false) => (WriteState::LeftOut, Some(WriteReason::NotChosen)),
+                    None => (WriteState::Unchanged, None),
+                };
+                (format!("f{i}.sc"), state, reason)
+            })
+            .collect()
+    }
+}
+
+/// The write set and each file's row, over every arrangement of up to four files below the master (each may link any later one, so
+/// shared files and four levels are in), no file, each file and each two files given a reason of their own, one that comes before
+/// `owner_not_written` or one that comes after it, each file with and without a value to write. The rows are worked out here another way: the set by trying every
+/// subset. A file left out because of a file that records it names a stopped one; the reasons keep the order the issue gives.
+#[test]
+fn the_write_set_is_the_largest_and_each_file_says_its_first_cause() {
+    use WriteReason::*;
+    let order = [
+        Unreadable,
+        KeptBodies,
+        NotAsRead,
+        NamedOtherwise,
+        Newer,
+        Signed,
+        OpenInTab,
+        Configuration,
+        OwnerNotWritten,
+        Conflict,
+        NotChosen,
+        DoesNotRebuild,
+        NotAsPassed,
+        ChildNotWritten,
+    ];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "the reasons' order");
+    let (mut cases, mut seen) = (0, BTreeSet::new());
+    for n in 1..=4usize {
+        let pairs: Vec<(usize, usize)> = (0..n).flat_map(|j| (j + 1..n).map(move |i| (j, i))).collect();
+        for links in 0..1u32 << pairs.len() {
+            let links = pairs.iter().enumerate().filter(|(k, _)| links & (1 << k) != 0).fold(0, |l, (_, (j, i))| l | (1 << (4 * j + i)));
+            for master in 1..1u32 << n {
+                let stops = (0..1u32 << n).filter(|s| s.count_ones() <= 2);
+                let kinds = stops.flat_map(|stops| (0..1u32 << n).filter(move |e| e & !stops == 0).map(move |early| (stops, early)));
+                for ((stops, early), values) in kinds.flat_map(|kind| (0..1u32 << n).map(move |values| (kind, values))) {
+                    let a = Arrangement { n, master, links, values, stops, early };
+                    if !a.reached() {
+                        continue;
+                    }
+                    cases += 1;
+                    let rows = decide(&a.facts());
+                    let got: Vec<_> = rows.iter().map(|r| (r.path.clone(), r.state, r.reason)).collect();
+                    seen.extend(got.iter().map(|(_, state, reason)| format!("{state:?} {reason:?}")));
+                    let mut want = a.expected();
+                    want.sort_by_key(|(path, ..)| got.iter().position(|(p, ..)| p == path));
+                    assert_eq!(got, want, "{a:?}");
+                    for r in &rows {
+                        let records: Vec<_> = r.records.iter().map(String::as_str).collect();
+                        let i: usize = r.path[1..2].parse().unwrap();
+                        let set = a.largest(0);
+                        let expected: Vec<String> =
+                            a.records(i).filter(|c| set & (1 << c) != 0 && r.state == WriteState::Ready).map(|c| format!("f{c}.sc")).collect();
+                        assert_eq!(records, expected, "{a:?} {r:?}");
+                        if r.reason == Some(OwnerNotWritten) {
+                            let named = r.detail.as_deref().unwrap_or_default();
+                            assert!(
+                                a.recorders(i).any(|o| named.starts_with(&format!("`f{o}.sc`, which links it, is not written: "))),
+                                "{a:?} {r:?}"
+                            );
+                        }
+                    }
+                    // Each file that links another comes before it.
+                    let place = |i: usize| rows.iter().position(|r| r.path == format!("f{i}.sc"));
+                    for (j, i) in pairs.iter().filter(|(j, i)| a.linked(*j, *i)) {
+                        assert!(place(*j).zip(place(*i)).is_none_or(|(j, i)| j < i), "{a:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 150_000, "{cases}");
+    let outcomes = ["Ready None", "Unchanged None", "LeftOut Some(Signed)", "LeftOut Some(OwnerNotWritten)", "LeftOut Some(NotChosen)"];
+    assert_eq!(seen, outcomes.map(String::from).into(), "every outcome is met");
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -557,6 +761,47 @@ fn a_generators_placement_asks_nothing() {
     assert!(shown["files"].as_array().unwrap().iter().all(|f| !f["path"].as_str().unwrap().ends_with("rail.sc")), "{shown}");
     assert_eq!(states(&shown), ["left_out"]);
     assert!(row(&shown, "door.sc")["detail"].as_str().is_some_and(|d| d.ends_with("a generator's placement passes it other values")), "{shown}");
+    // Its placement inside an owner file: the file is left out, and the owner, which would only have recorded it, is not saved and keeps
+    // its bytes and its backup.
+    let owner = dir.join("owner.sc");
+    let mut o = Session::default();
+    let comp = run(&mut o, "component.insert_design", json!({"path": door, "name": "Door code"}))["component"].clone();
+    run(&mut o, "component.set_link_parameters", json!({"component": "Door code", "parameters": {"h": "9 mm"}}));
+    run(&mut o, "component.metadata.set", json!({"component": comp, "values": {"org.solidcraft.generator": {"id": "rail"}}}));
+    run(&mut o, "file.save", json!({"path": owner}));
+    std::fs::write(backup(&owner), b"old").unwrap();
+    let mut s = master(&dir, &[(&door, "Door")], "40 mm");
+    run(&mut s, "component.insert_design", json!({"path": owner, "name": "Owner"}));
+    let before = disk(&[door.clone(), owner.clone()]);
+    let done = write(&mut s, json!({}));
+    assert_eq!((&row(&done, "door.sc")["state"], disk(&[door, owner])), (&json!("left_out"), before), "{done}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file saved only to record a written child is checked as its placements build it too. `owner.sc` holds
+/// 1 mm and links `child.sc`, which the master writes; a generator's placement in `holder.sc` builds the owner at 9 mm. The owner is
+/// left out, so the child is not written either, and the three keep their bytes and their backups.
+#[test]
+fn a_file_saved_only_to_record_a_child_is_checked_as_its_placements_build_it() {
+    let dir = folder("record-only");
+    let files = ["child.sc", "owner.sc", "holder.sc"].map(|file| dir.join(file));
+    let [child, owner, holder] = files.clone();
+    save_part(&child, "h", "1 mm", &[]);
+    let mut o = save_part(&owner, "h", "1 mm", &[]);
+    run(&mut o, "component.insert_design", json!({"path": child, "name": "Child"}));
+    run(&mut o, "file.save", json!({"path": owner, "linked_bodies": true}));
+    let mut h = Session::default();
+    let comp = run(&mut h, "component.insert_design", json!({"path": owner, "name": "Owner code"}))["component"].clone();
+    run(&mut h, "component.set_link_parameters", json!({"component": "Owner code", "parameters": {"h": "9 mm"}}));
+    run(&mut h, "component.metadata.set", json!({"component": comp, "values": {"org.solidcraft.generator": {"id": "rail"}}}));
+    run(&mut h, "file.save", json!({"path": holder, "linked_bodies": true}));
+    let mut s = master(&dir, &[(&child, "Child")], "40 mm");
+    run(&mut s, "component.insert_design", json!({"path": holder, "name": "Holder"}));
+    files.iter().for_each(|f| std::fs::write(backup(f), b"old").unwrap());
+    let before = disk(&files);
+    let done = write(&mut s, json!({}));
+    assert!(row(&done, "owner.sc")["detail"].as_str().is_some_and(|d| d.contains("a generator's placement passes it other values")), "{done}");
+    assert_eq!((&row(&done, "child.sc")["state"], disk(&files)), (&json!("left_out"), before), "{done}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1343,6 +1588,11 @@ fn a_signed_design_and_the_masters_own_file_are_not_written_and_designs_with_lin
     let mut container = zip::ZipWriter::new_append(std::fs::File::options().read(true).write(true).open(&signed).unwrap()).unwrap();
     container.start_file("provenance/log.cbor", zip::write::SimpleFileOptions::default()).unwrap();
     container.finish().unwrap();
+    // The leaf holds a component made from memory, which names no file.
+    let mut part = opened(&leaf);
+    let memory = solidcraft_doc::DesignLink { path: String::new(), ..Default::default() };
+    part.doc_mut().links.insert(7, memory);
+    run(&mut part, "file.save", json!({}));
     let mut part = save_part(&linking, "h", "5 mm", &[]);
     run(&mut part, "component.insert_design", json!({"path": leaf, "name": "Leaf"}));
     run(&mut part, "file.save", json!({}));
@@ -1354,11 +1604,6 @@ fn a_signed_design_and_the_masters_own_file_are_not_written_and_designs_with_lin
     let mut part = save_part(&drawn, "h", "5 mm", &[]);
     run(&mut part, "drawing.create", json!({}));
     Arc::make_mut(&mut part.doc_mut().drawings[0]).sources[0].path = Some("leaf.sc".into());
-    run(&mut part, "file.save", json!({}));
-    // The leaf holds a component made from memory, which names no file.
-    let mut part = opened(&leaf);
-    let memory = solidcraft_doc::DesignLink { path: String::new(), ..Default::default() };
-    part.doc_mut().links.insert(7, memory);
     run(&mut part, "file.save", json!({}));
     let parts = [(&signed, "Signed"), (&linking, "Linking"), (&step, "Step"), (&drawn, "Drawn"), (&leaf, "Leaf"), (&own, "Own")];
     let mut s = master(&dir, &parts.map(|(path, name)| (path.as_path(), name)), "7 mm");
@@ -1648,41 +1893,1022 @@ fn ends(s: &Session) -> Value {
     rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the preview ended").unwrap()
 }
 
-/// A file with links of its own is written at the passed value, its link inside following; no file below it is written, moved or made,
-/// in a preview or a write. A file below that changes after the preview gives the file another design, so that preview writes nothing.
+/// A design at `path` with the user parameter `h` (`own`) and a component `Inner` linking `to`, passing it `passes`, an expression over
+/// `h`.
+fn passing(path: &Path, own: &str, to: &Path, passes: &str) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": own}));
+    run(&mut s, "component.insert_design", json!({"path": to, "name": "Inner", "parameter_expressions": {"h": passes}}));
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+/// The top of each body of `s`, lowest first.
+fn heights(s: &Session) -> Vec<f64> {
+    let world = s.world_state().unwrap();
+    let mut tops: Vec<f64> = world.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.max.z).collect();
+    tops.sort_by(f64::total_cmp);
+    tops
+}
+
+fn all_at(tops: &[f64], at: f64) -> bool {
+    !tops.is_empty() && tops.iter().all(|top| (top - at).abs() < 1e-6)
+}
+
+/// Three levels: the master passes `h` to the mid file, which passes twice its own `h` to the low file, which passes its own to the leaf
+/// (a box `h` tall). The preview lists the three, each file that links another before it, with the values worked out here; it makes
+/// nothing. A leaf that changes after the preview makes the write write nothing. The write saves the three, and each is saved holding
+/// the one below as it is saved: its link records those bytes and its bodies are that file's. The master's next value edit drives every
+/// level with no file said to have changed.
 #[test]
-fn a_file_with_links_of_its_own_is_written_and_nothing_below_it_is_touched() {
-    let dir = folder("below");
+fn three_levels_are_written_each_holding_the_one_below_as_it_is_saved() {
+    let dir = folder("levels");
     let below = dir.join("below");
     std::fs::create_dir_all(&below).unwrap();
     let (leaf, low, mid) = (below.join("leaf.sc"), below.join("low.sc"), dir.join("mid.sc"));
     save_part(&leaf, "h", "5 mm", &[]);
-    linking(&low, "6 mm", &leaf, true);
-    linking(&mid, "7 mm", &low, true);
+    passing(&low, "6 mm", &leaf, "h");
+    passing(&mid, "7 mm", &low, "h * 2");
     let mut s = master(&dir, &[(&mid, "Mid")], "11 mm");
-    let untouched = tree(&below);
     let before = tree(&dir);
     let shown = preview(&mut s, json!({}));
-    assert_eq!((states(&shown), tree(&dir)), (vec!["ready"], before), "a preview makes nothing: {shown}");
-    // The leaf changes after the preview: the mid file's design changes with it, and the preview writes nothing.
+    assert_eq!((states(&shown), tree(&dir)), (vec!["ready"; 3], before), "a preview makes nothing: {shown}");
+    let order: Vec<&str> = shown["files"].as_array().unwrap().iter().filter_map(|r| r["path"].as_str()).collect();
+    assert_eq!(order, [&mid, &low, &leaf].map(|f| f.to_str().unwrap()), "each file that links another first");
+    for (file, value) in [("mid.sc", "11 mm"), ("low.sc", "22 mm"), ("leaf.sc", "22 mm")] {
+        assert_eq!(row(&shown, file)["changes"][0]["new"], value, "{file}: {shown}");
+    }
+    assert_eq!(row(&shown, "mid.sc")["records"], json!([low]), "{shown}");
+    assert_eq!(row(&shown, "leaf.sc")["placements"][0]["in"], json!(low), "{shown}");
+    // The leaf changes after the preview: the preview writes nothing.
     let leaf_bytes = std::fs::read(&leaf).unwrap();
-    let other = folder("below-other").join("leaf.sc");
+    let other = folder("levels-other").join("leaf.sc");
     save_part(&other, "h", "5.5 mm", &[]);
     std::fs::copy(&other, &leaf).unwrap();
     let stale = write_shown(&mut s, json!({}), &shown);
     assert_eq!(stale["committed"], false, "{stale}");
     std::fs::write(&leaf, &leaf_bytes).unwrap();
-    let untouched_now = tree(&below);
     let done = write(&mut s, json!({}));
-    assert_eq!(states(&done), ["saved"], "{done}");
-    assert_eq!(tree(&below), untouched_now, "nothing below is written, moved or made");
-    assert_eq!(untouched.len(), untouched_now.len());
-    let beside: std::collections::BTreeSet<_> = tree(&dir).into_iter().map(|(path, _)| path).filter(|p| !p.starts_with(&below)).collect();
-    assert_eq!(beside, ["master.sc", "mid.sc", "mid.sc.bak"].map(|f| dir.join(f)).into(), "the file written and its backup only");
-    let written = opened(&mid);
-    let inner = written.doc.links.values().next().unwrap();
-    assert_eq!(inner.parameters.get("h").map(String::as_str), Some("11 mm"), "its link inside followed");
+    assert_eq!(states(&done), ["saved"; 3], "{done}");
+    for (owner, file) in [(&mid, &low), (&low, &leaf)] {
+        let opened = opened(owner);
+        let inner = opened.doc.links.values().next().unwrap();
+        assert!(super::super::link_holds(inner, &std::fs::read(file).unwrap()), "{owner:?} records {file:?} as it is saved");
+        assert!(all_at(&heights(&opened), 22.0), "{owner:?} holds the leaf 22 mm tall: {:?}", heights(&opened));
+    }
+    assert!(super::super::link_holds(link(&s, "mid.sc"), &std::fs::read(&mid).unwrap()), "the master records the mid file");
+    let changed = run(&mut s, "parameters.change", json!({"name": "value", "expression": "12 mm"}));
+    let warned = changed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|w| w.contains("changed"));
+    assert!(!warned && all_at(&heights(&s), 24.0), "the next edit drives every level: {changed} {:?}", heights(&s));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Three files `f1.sc` to `f3.sc` in `dir`, each with `h` (5 mm) and a box `h` tall, each linking the later ones `links` names (bit
+/// `3 * j + i` for `f{j}` linking `f{i}`) passing `h` on; and the master, linking `f1.sc` and those `master` names (bit `i`), passing
+/// `value` (11 mm). Every file is written at 11 mm.
+fn levels(dir: &Path, master: u32, links: u32) -> (Session, Vec<PathBuf>) {
+    let paths: Vec<PathBuf> = (1..=3).map(|i| dir.join(format!("f{i}.sc"))).collect();
+    for j in (1..=3usize).rev() {
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": "h", "body_name": "Box"}));
+        for i in (j + 1..=3).filter(|i| links & (1 << (3 * j + i)) != 0) {
+            run(&mut part, "component.insert_design", json!({"path": paths[i - 1], "name": format!("F{i}"), "parameter_expressions": {"h": "h"}}));
+        }
+        run(&mut part, "file.save", json!({"path": paths[j - 1]}));
+    }
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "value", "expression": "11 mm"}));
+    for i in (1..=3usize).filter(|i| *i == 1 || master & (1 << i) != 0) {
+        run(&mut s, "component.insert_design", json!({"path": paths[i - 1], "name": format!("M{i}"), "parameter_expressions": {"h": "value"}}));
+    }
+    run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+    (s, paths)
+}
+
+/// A failed save or Cancel stops what records the file, through every level, and nothing else: over three real files in every
+/// arrangement (each may link any later one; the master links the first and any other), each file's save failed in turn and Cancel
+/// coming before each, with and without an offered plan. Worked out here from the arrangement: the file is failed or cancelled; every
+/// file that records it, through every level, is left out as `child_not_written`; every file saved records only files saved; a file not
+/// saved that records one that was says so; and each file on disk is changed exactly when it is saved.
+#[test]
+fn a_failed_save_or_cancel_stops_what_records_the_file_and_nothing_else() {
+    let mut arrangements = Vec::new();
+    for master in [0u32, 4, 8, 12] {
+        for links in 0..8u32 {
+            let links = [(1usize, 2usize), (1, 3), (2, 3)]
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| links & (1 << k) != 0)
+                .fold(0, |l, (_, (j, i))| l | (1 << (3 * j + i)));
+            let linked = |j: usize, i: usize| links & (1 << (3 * j + i)) != 0;
+            if (2..=3).all(|i| master & (1 << i) != 0 || (1..i).any(|j| linked(j, i))) {
+                arrangements.push((master, links));
+            }
+        }
+    }
+    // Each arrangement on a thread of its own (the test's Cancel and failure are the thread's), with the kernel's stack.
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = arrangements
+            .iter()
+            .enumerate()
+            .map(|(n, &(master, links))| {
+                std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, move || stops(n, master, links)).unwrap()
+            })
+            .collect();
+        for run in runs {
+            run.join().unwrap();
+        }
+    });
+    assert!(arrangements.len() >= 16, "{}", arrangements.len());
+}
+
+/// [`a_failed_save_or_cancel_stops_what_records_the_file_and_nothing_else`] for one arrangement.
+fn stops(n: usize, master: u32, links: u32) {
+    use solidcraft_doc::progress::{Progress, watch};
+    let linked = |j: usize, i: usize| links & (1 << (3 * j + i)) != 0;
+    // Every file that records file `i`, through every level.
+    let above = |i: usize| -> BTreeSet<usize> {
+        let (mut above, mut todo) = (BTreeSet::new(), vec![i]);
+        while let Some(at) = todo.pop() {
+            todo.extend((1..at).filter(|&j| linked(j, at) && above.insert(j)));
+        }
+        above
+    };
+    let made = folder(&format!("stops-{master}-{links}"));
+    let (_, paths) = levels(&made, master, links);
+    let files: Vec<(PathBuf, Vec<u8>)> = paths.iter().chain([&made.join("master.sc")]).map(|p| (p.clone(), std::fs::read(p).unwrap())).collect();
+    for (k, cancel) in (1..=3usize).flat_map(|k| [(k, false), (k, true)]) {
+        let offered = (n + k).is_multiple_of(2);
+        for (path, bytes) in &files {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let mut s = opened(&made.join("master.sc"));
+        let before = disk(&paths);
+        let seen = shown(&mut s, offered);
+        assert_eq!(states(&seen), ["ready"; 3], "{seen}");
+        let place = seen["files"].as_array().unwrap().iter().position(|r| r["path"] == json!(paths[k - 1])).unwrap();
+        let done = match cancel {
+            true => {
+                super::CANCEL_AT.with(|c| c.set(Some(place + 1)));
+                let done = watch(Arc::new(Progress::default()), || write_shown(&mut s, json!({}), &seen));
+                super::CANCEL_AT.with(|c| c.set(None));
+                done
+            }
+            false => {
+                super::FAIL_SAVE.with(|f| *f.borrow_mut() = Some(format!("f{k}.sc")));
+                let done = write_shown(&mut s, json!({}), &seen);
+                super::FAIL_SAVE.with(|f| *f.borrow_mut() = None);
+                done
+            }
+        };
+        assert_eq!(done["committed"], true, "{done}");
+        let state = |i: usize| row(&done, &format!("f{i}.sc"))["state"].as_str().unwrap().to_owned();
+        let case = format!("master {master} links {links} f{k} cancel {cancel} offered {offered}: {done}");
+        assert_eq!(state(k), if cancel { "cancelled" } else { "failed" }, "{case}");
+        for i in above(k) {
+            assert_eq!(row(&done, &format!("f{i}.sc"))["reason"], "child_not_written", "{case}");
+        }
+        for i in 1..=3usize {
+            let saved = state(i) == "saved";
+            assert_eq!(disk(&paths)[i - 1] != before[i - 1], saved, "f{i} on disk: {case}");
+            let below: Vec<usize> = (i + 1..=3).filter(|&c| linked(i, c)).collect();
+            if saved {
+                assert!(below.iter().all(|&c| state(c) == "saved"), "f{i} records only files saved: {case}");
+            } else if below.iter().any(|&c| state(c) == "saved") {
+                let said = row(&done, &format!("f{i}.sc"))["detail"].as_str().unwrap_or_default().to_owned();
+                assert!(said.contains(&format!("Update Links in `f{i}.sc` takes it in")), "{case}");
+            }
+            if !cancel && i != k && !above(k).contains(&i) {
+                assert!(saved, "a file that does not record it is saved as planned: f{i}: {case}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(made);
+}
+
+/// Signature records that can't be read, added to the container at `path`: they are signature records.
+fn sign(path: &Path) {
+    let mut container = zip::ZipWriter::new_append(std::fs::File::options().read(true).write(true).open(path).unwrap()).unwrap();
+    container.start_file("provenance/log.cbor", zip::write::SimpleFileOptions::default()).unwrap();
+    container.finish().unwrap();
+}
+
+/// A design at `path` with `h` (`own`) and a box `h` tall, linking each of `to` as its component, passing `h` on where it says so.
+fn owning(path: &Path, own: &str, to: &[(&Path, &str, Option<&str>)], bodies: bool) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": own}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": "h", "body_name": "Box"}));
+    for (file, name, passes) in to {
+        let p = match passes {
+            Some(e) => json!({"path": file, "name": name, "parameter_expressions": {"h": e}}),
+            None => json!({"path": file, "name": name}),
+        };
+        run(&mut s, "component.insert_design", p);
+    }
+    run(&mut s, "file.save", json!({"path": path, "linked_bodies": bodies}));
+}
+
+/// A reason of a file below stops exactly the files that record it. The master passes `h` to `a.sc` and `b.sc`, which both pass it to
+/// the shared leaf `l.sc`; `a.sc` passes it to `x.sc`, which passes it to `y.sc`; the master passes it to `y.sc` too. A file that is
+/// not written passes on what it holds. `x.sc` signed, open in a tab, asked two values (the master asks another), or unreadable (then
+/// linked by `a.sc` with no value, the master passing it one): `x.sc` is left out for it, `y.sc` for `x.sc` (an unreadable file names
+/// none, so it is written), and the others are written. `a.sc` signed: the shared leaf is left out naming it and its first cause;
+/// `x.sc`, which `a.sc` passes what it holds, has nothing to write, and `y.sc` is asked two values; `b.sc` is written.
+#[test]
+fn a_reason_below_stops_exactly_what_records_the_file() {
+    for case in ["signed", "tab", "conflict", "unreadable", "a signed"] {
+        let dir = folder(&format!("stops-below-{}", case.replace(' ', "-")));
+        let p = |n: &str| dir.join(n);
+        save_part(&p("y.sc"), "h", "5 mm", &[]);
+        owning(&p("x.sc"), "5 mm", &[(&p("y.sc"), "Y", Some("h"))], true);
+        if case == "signed" {
+            sign(&p("x.sc"));
+        }
+        save_part(&p("l.sc"), "h", "5 mm", &[]);
+        let to_x = if case == "unreadable" { None } else { Some("h") };
+        owning(&p("a.sc"), "5 mm", &[(&p("l.sc"), "L", Some("h")), (&p("x.sc"), "X", to_x)], true);
+        if case == "a signed" {
+            sign(&p("a.sc"));
+        }
+        owning(&p("b.sc"), "5 mm", &[(&p("l.sc"), "L", Some("h"))], true);
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "11 mm"}));
+        for name in ["a", "b"] {
+            run(
+                &mut s,
+                "component.insert_design",
+                json!({"path": p(&format!("{name}.sc")), "name": name.to_uppercase(), "parameter_expressions": {"h": "value"}}),
+            );
+        }
+        run(&mut s, "component.insert_design", json!({"path": p("y.sc"), "name": "Y2", "parameter_expressions": {"h": "value"}}));
+        match case {
+            "conflict" => {
+                run(&mut s, "component.insert_design", json!({"path": p("x.sc"), "name": "X2", "parameter_expressions": {"h": "value + 1 mm"}}))
+            }
+            "unreadable" => run(&mut s, "component.insert_design", json!({"path": p("x.sc"), "name": "X2", "parameter_expressions": {"h": "value"}})),
+            _ => Value::Null,
+        };
+        run(&mut s, "file.save", json!({"path": p("master.sc")}));
+        match case {
+            "tab" => s.open_designs.set([p("x.sc").display().to_string()]),
+            "unreadable" => std::fs::write(p("x.sc"), b"not a design").unwrap(),
+            _ => {}
+        }
+        let names = ["a.sc", "b.sc", "l.sc", "x.sc", "y.sc"];
+        let before = disk(&names.map(&p));
+        let done = write(&mut s, json!({}));
+        let said = |file: &str| {
+            let r = row(&done, file);
+            (r["state"].as_str().unwrap_or_default().to_owned(), r["reason"].as_str().unwrap_or_default().to_owned())
+        };
+        let saved = |_: &str| (String::from("saved"), String::new());
+        let out = |reason: &str| (String::from("left_out"), reason.to_owned());
+        let expected: Vec<(&str, (String, String))> = match case {
+            "signed" | "tab" | "conflict" => {
+                let own = match case {
+                    "signed" => "signed",
+                    "tab" => "open_in_tab",
+                    _ => "conflict",
+                };
+                vec![("a.sc", saved("a")), ("b.sc", saved("b")), ("l.sc", saved("l")), ("x.sc", out(own)), ("y.sc", out("owner_not_written"))]
+            }
+            "unreadable" => vec![("a.sc", saved("a")), ("b.sc", saved("b")), ("l.sc", saved("l")), ("x.sc", out("unreadable")), ("y.sc", saved("y"))],
+            _ => vec![
+                ("a.sc", out("signed")),
+                ("b.sc", saved("b")),
+                ("l.sc", out("owner_not_written")),
+                ("x.sc", (String::from("unchanged"), String::new())),
+                ("y.sc", out("conflict")),
+            ],
+        };
+        for (file, want) in &expected {
+            assert_eq!(&said(file), want, "{case} {file}: {done}");
+        }
+        assert_eq!(done["files"].as_array().unwrap().len(), expected.len(), "{case}: {done}");
+        for (k, name) in names.iter().enumerate() {
+            let written = expected.iter().any(|(f, (state, _))| f == name && state == "saved");
+            assert_eq!(disk(&names.map(&p))[k] != before[k], written, "{case} {name} on disk");
+        }
+        let (file, said) = match case {
+            "a signed" => ("l.sc", "`a.sc`, which links it, is not written: `a.sc`: signed design: not written yet"),
+            "signed" => ("y.sc", "`x.sc`, which links it, is not written: `x.sc`: signed design: not written yet"),
+            _ => ("", ""),
+        };
+        if !file.is_empty() {
+            assert_eq!(row(&done, file)["detail"], said, "{done}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A file that only records a file written is written holding it as it is saved, whether it kept that file's bodies or was saved
+/// without them: its link records the new bytes and its bodies are the new ones, as are the master's of it. One whose other link,
+/// saved without bodies, leads to a file that changed since is left out (reading it back would take in that change unasked), and so is
+/// the file it records; its bytes are as they were.
+#[test]
+fn an_owner_is_saved_holding_its_child_as_the_child_is_saved() {
+    for case in ["kept", "lean", "changed beside"] {
+        let dir = folder(&format!("holding-{}", case.replace(' ', "-")));
+        let p = |n: &str| dir.join(n);
+        save_part(&p("c.sc"), "h", "5 mm", &[]);
+        save_part(&p("other.sc"), "h", "5 mm", &[]);
+        let lean = case != "kept";
+        // `a.sc` links the child with no value of its own, and another part.
+        let mut a = Session::default();
+        run(&mut a, "component.insert_design", json!({"path": p("c.sc"), "name": "C"}));
+        run(&mut a, "component.insert_design", json!({"path": p("other.sc"), "name": "Other"}));
+        run(&mut a, "file.save", json!({"path": p("a.sc"), "linked_bodies": !lean}));
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "11 mm"}));
+        run(&mut s, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"h": "value"}}));
+        run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A"}));
+        run(&mut s, "file.save", json!({"path": p("master.sc")}));
+        if case == "changed beside" {
+            save_part(&p("other.sc"), "h", "7 mm", &[]);
+        }
+        let a_before = std::fs::read(p("a.sc")).unwrap();
+        let done = write(&mut s, json!({}));
+        if case == "changed beside" {
+            let r = row(&done, "a.sc");
+            assert_eq!(r["reason"], "does_not_rebuild", "{done}");
+            assert!(r["detail"].as_str().is_some_and(|d| d.contains("Update Links")), "{r}");
+            assert_eq!(row(&done, "c.sc")["reason"], "owner_not_written", "{done}");
+            assert_eq!(std::fs::read(p("a.sc")).unwrap(), a_before, "untouched");
+        } else {
+            assert_eq!(states(&done), ["saved", "saved"], "{done}");
+            let holder = opened(&p("a.sc"));
+            let inner = holder.doc.links.values().find(|l| l.path.ends_with("c.sc")).unwrap();
+            assert!(super::super::link_holds(inner, &std::fs::read(p("c.sc")).unwrap()), "{case}: it records the child as saved");
+            let tops = heights(&holder);
+            assert!(
+                tops.iter().any(|t| (t - 11.0).abs() < 1e-6) && tops.iter().all(|t| (t - 5.0).abs() < 1e-6 || (t - 11.0).abs() < 1e-6),
+                "{case}: {tops:?}"
+            );
+            assert!(super::super::link_holds(link(&s, "a.sc"), &std::fs::read(p("a.sc")).unwrap()), "the master records it");
+            assert_eq!(
+                heights(&s).iter().filter(|t| (*t - 11.0).abs() < 1e-6).count(),
+                2,
+                "{case}: the master's copies of the child: {:?}",
+                heights(&s)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A part at `path` whose `Enable` (1) switches, by a rule, what the member asks of it: `bodies`, a second body; `faces`, a hole;
+/// `own mesh`, its mesh body; `mesh`, nothing (a plain box).
+fn switching(path: &Path, member: &str) {
+    let mut p = Session::default();
+    run(&mut p, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut p, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    let switched = match member {
+        "bodies" => {
+            Some(run(&mut p, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Boss", "name": "Boss"})))
+        }
+        "faces" => Some(run(&mut p, "solid.hole", json!({"position": [5, 5, 10], "diameter": 4, "name": "Hole"}))),
+        "own mesh" => {
+            user_mesh(&mut p, 0);
+            Some(Value::Null)
+        }
+        _ => None,
+    };
+    if switched.is_some() {
+        let feature = p.doc.features.last().map_or(0, |f| f.id);
+        let name = p.doc.features.last().map(|f| f.name.clone()).unwrap();
+        run(&mut p, "config.configure", json!({"params": ["Enable"], "features": [name]}));
+        let rule = json!({"id": "off", "name": "off", "enabled": true,
+            "condition": {"type": "parameter", "parameter": "Enable", "operator": "eq", "expression": "0"},
+            "effect": {"type": "drive_suppression", "feature": feature, "value": true}});
+        run(&mut p, "config.rule", json!({"rule": rule}));
+    }
+    run(&mut p, "file.save", json!({"path": path}));
+}
+
+/// What a design holds that names the Import feature or the body of its link to `c.sc`, as `mark` gives it one: each kind of record in
+/// a document that refers to a feature or a body by id or name and that a test can set here.
+const MARKS: [&str; 8] = ["material", "look", "collision shape", "edgeless", "hidden", "timeline group", "suppression column", "rule"];
+
+/// Gives `s` a record of the kind `mark` names on its link to `c.sc` (the one that passes nothing): its Import feature, or its body.
+fn mark(s: &mut Session, mark: &str) {
+    let link = s.doc.links.values().find(|l| l.path.ends_with("c.sc") && l.parameters.is_empty()).unwrap();
+    let feature = s.doc.feature(link.feature).unwrap();
+    let (id, name, body) = (feature.id, feature.name.clone(), feature.body_names[0].clone());
+    match mark {
+        "material" => drop(s.doc_mut().materials.insert(body, "Steel".into())),
+        "look" => drop(run(s, "appearance.assign", json!({"bodies": [body], "appearance": "ABS - Yellow"}))),
+        "collision shape" => drop(s.doc_mut().collision_shapes.insert(body, solidcraft_doc::CollisionShape::Mesh)),
+        "edgeless" => drop(s.doc_mut().edgeless_bodies.insert(body)),
+        "hidden" => s.doc_mut().visibility.hidden_bodies.push(body),
+        "timeline group" => {
+            let group_id = s.doc_mut().new_object_id().unwrap();
+            let group = solidcraft_doc::TimelineGroup { id: group_id, name: "Held".into(), features: vec![id], ..Default::default() };
+            s.doc_mut().timeline_groups.push(group);
+        }
+        "suppression column" => drop(run(s, "config.configure", json!({"features": [name]}))),
+        _ => {
+            run(s, "parameters.add", json!({"name": "Show", "expression": "1", "unit": ""}));
+            run(s, "config.configure", json!({"params": ["Show"], "features": [name]}));
+            let rule = json!({"id": "hide", "name": "hide", "enabled": true,
+                "condition": {"type": "parameter", "parameter": "Show", "operator": "eq", "expression": "0"},
+                "effect": {"type": "drive_suppression", "feature": id, "value": true}});
+            run(s, "config.rule", json!({"rule": rule}));
+        }
+    }
+}
+
+/// The records of `doc` that `mark` can give.
+fn marks(doc: &solidcraft_doc::Document) -> Value {
+    json!([doc.materials, doc.appearances, doc.collision_shapes, doc.edgeless_bodies, doc.visibility, doc.timeline_groups, doc.configs])
+}
+
+/// For each kind of record a design holds that refers to the Import feature or the body of its link to a written file, a file that
+/// records it and the open design: a file whose bodies only change shape is taken in, and so is one that gains a mesh body (a Mesh
+/// Import made for the link removes nothing; the mesh is added after the designs read the file, and their records follow, as Update
+/// Links leaves them), and the record is as it was; one whose number of bodies changes is left out, and the design is as it was.
+#[test]
+fn every_record_on_a_link_stays_or_its_file_is_left_out() {
+    std::thread::scope(|scope| {
+        let runs: Vec<_> =
+            MARKS.iter().map(|&kind| std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, move || marked(kind)).unwrap()).collect();
+        for run in runs {
+            run.join().unwrap();
+        }
+    });
+}
+
+/// [`every_record_on_a_link_stays_or_its_file_is_left_out`] for one kind of record.
+fn marked(kind: &str) {
+    for (child, taken) in [("shape", true), ("gains mesh", true), ("bodies", false)] {
+        for holder in ["a file", "this design"] {
+            let dir = folder(&format!("marked-{}-{child}-{}", kind.replace(' ', "-"), holder.replace(' ', "-")));
+            let p = |n: &str| dir.join(n);
+            match child {
+                "shape" | "gains mesh" => {
+                    let mut part = Session::default();
+                    run(&mut part, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+                    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": "10 mm * (1 + Enable)", "body_name": "Cube"}));
+                    run(&mut part, "file.save", json!({"path": p("c.sc")}));
+                }
+                _ => switching(&p("c.sc"), child),
+            }
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+            if holder == "a file" {
+                let mut a = Session::default();
+                run(&mut a, "component.insert_design", json!({"path": p("c.sc"), "name": "C"}));
+                mark(&mut a, kind);
+                run(&mut a, "file.save", json!({"path": p("a.sc")}));
+                run(&mut s, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"Enable": "value"}}));
+                run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A"}));
+            } else {
+                let mut a = Session::default();
+                run(&mut a, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+                run(&mut a, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"Enable": "Enable"}}));
+                run(&mut a, "file.save", json!({"path": p("a.sc")}));
+                run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A", "parameter_expressions": {"Enable": "value"}}));
+                run(&mut s, "component.insert_design", json!({"path": p("c.sc"), "name": "Held"}));
+                mark(&mut s, kind);
+            }
+            run(&mut s, "file.save", json!({"path": p("master.sc")}));
+            if child == "gains mesh" {
+                let mut c = opened(&p("c.sc"));
+                user_mesh(&mut c, 0);
+                run(&mut c, "file.save", json!({}));
+                let mut a = opened(&p("a.sc"));
+                record_now(&mut a, &p("c.sc"));
+                run(&mut a, "file.save", json!({}));
+                record_now(&mut s, &p("c.sc"));
+                record_now(&mut s, &p("a.sc"));
+            }
+            let held = |s: &Session| match holder {
+                "a file" => marks(&opened(&p("a.sc")).doc),
+                _ => marks(&s.doc),
+            };
+            let (before, a_before) = (held(&s), std::fs::read(p("a.sc")).unwrap());
+            let done = write(&mut s, json!({}));
+            let case = format!("{kind} {child} {holder}: {done}");
+            match taken {
+                true => assert_eq!(row(&done, "c.sc")["state"], "saved", "{case}"),
+                false => {
+                    assert_eq!(row(&done, "c.sc")["reason"], "kept_bodies", "{case}");
+                    if holder == "a file" {
+                        assert_eq!(std::fs::read(p("a.sc")).unwrap(), a_before, "{case}");
+                    }
+                }
+            }
+            assert_eq!(held(&s), before, "the record is as it was: {case}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// A mesh `Scan` in the component `comp` of `s` brought in from `file` (another design's file of the same name as the linked one), its
+/// one triangle at `x`.
+fn pasted_mesh(s: &mut Session, comp: u64, file: &Path, x: f64) {
+    let mesh = solidcraft_doc::MeshData {
+        name: "Scan".into(),
+        positions: vec![x, 0.0, 0.0, x + 1.0, 0.0, 0.0, x, 1.0, 0.0].into(),
+        triangles: vec![0, 1, 2].into(),
+        corner_normals: Vec::new().into(),
+        fan_diagonals: Vec::new().into(),
+        color: None,
+    };
+    let kind = solidcraft_doc::FeatureKind::MeshImport { file: file.display().to_string(), meshes: vec![mesh] };
+    let id = s.doc_mut().add_feature(kind, Some("Pasted")).unwrap();
+    s.doc_mut().feature_mut(id).unwrap().component = comp;
+}
+
+/// No Mesh Import that exists in a design that records a written file changes when it takes that file in. A mesh brought in from
+/// `archive/part.sc` into the component linking `current/part.sc`, which gains a mesh of the same name: the file is left out, the
+/// pasted mesh keeps its file and its vertices, in a file and in the open design. On the other side, a design that passes the value
+/// that removes the file's mesh already holds its meshes as they will be (its drive took them): the file is written.
+#[test]
+fn a_mesh_in_a_design_is_never_changed_by_taking_a_file_in() {
+    for holder in ["a file", "this design"] {
+        let dir = folder(&format!("pasted-{}", holder.replace(' ', "-")));
+        let p = |n: &str| dir.join(n);
+        std::fs::create_dir_all(p("current")).unwrap();
+        let (part, archive) = (p("current/part.sc"), p("archive/part.sc"));
+        let mut c = Session::default();
+        run(&mut c, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+        run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": "10 mm * (1 + Enable)", "body_name": "Cube"}));
+        run(&mut c, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+        run(&mut s, "component.insert_design", json!({"path": part, "name": "C", "parameter_expressions": {"Enable": "value"}}));
+        let held = |s: &Session| s.doc.links.iter().find(|(_, l)| l.parameters.is_empty()).map(|(c, _)| *c).unwrap();
+        if holder == "a file" {
+            let mut a = Session::default();
+            run(&mut a, "component.insert_design", json!({"path": part, "name": "Held"}));
+            let comp = held(&a);
+            pasted_mesh(&mut a, comp, &archive, 5.0);
+            run(&mut a, "file.save", json!({"path": p("a.sc")}));
+            run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A"}));
+        } else {
+            run(&mut s, "component.insert_design", json!({"path": part, "name": "Held"}));
+            let comp = held(&s);
+            pasted_mesh(&mut s, comp, &archive, 5.0);
+        }
+        run(&mut s, "file.save", json!({"path": p("master.sc")}));
+        // The part gains a mesh of the same name after the designs read it; their records follow it.
+        let mut c = opened(&part);
+        user_mesh(&mut c, 0);
+        run(&mut c, "file.save", json!({}));
+        if holder == "a file" {
+            let mut a = opened(&p("a.sc"));
+            record_now(&mut a, &part);
+            run(&mut a, "file.save", json!({}));
+            record_now(&mut s, &p("a.sc"));
+        }
+        record_now(&mut s, &part);
+        let pasted = |doc: &solidcraft_doc::Document| doc.features.iter().find(|f| f.name == "Pasted").map(|f| format!("{:?}", f.kind)).unwrap();
+        let mine = |s: &Session| if holder == "a file" { pasted(&opened(&p("a.sc")).doc) } else { pasted(&s.doc) };
+        let (before, part_before) = (mine(&s), std::fs::read(&part).unwrap());
+        let done = write(&mut s, json!({}));
+        let r = row(&done, "part.sc");
+        assert_eq!(r["reason"], "kept_bodies", "{holder}: {done}");
+        assert!(r["detail"].as_str().is_some_and(|d| d.contains("a mesh (Pasted)")), "{holder}: {r}");
+        assert_eq!((mine(&s), std::fs::read(&part).unwrap()), (before, part_before), "{holder}: the pasted mesh and the part are as they were");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // A design that passes the value: its drive already took the part's meshes as they will be.
+    for holder in ["a file", "this design"] {
+        let dir = folder(&format!("passing-{}", holder.replace(' ', "-")));
+        let p = |n: &str| dir.join(n);
+        switching(&p("c.sc"), "own mesh");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+        if holder == "a file" {
+            let mut a = Session::default();
+            run(&mut a, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+            run(&mut a, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"Enable": "Enable"}}));
+            run(&mut a, "file.save", json!({"path": p("a.sc")}));
+            run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A", "parameter_expressions": {"Enable": "value"}}));
+        } else {
+            run(&mut s, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"Enable": "value"}}));
+        }
+        run(&mut s, "file.save", json!({"path": p("master.sc")}));
+        let done = write(&mut s, json!({}));
+        assert_eq!(row(&done, "c.sc")["state"], "saved", "{holder}: {done}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The bytes of a file written, read back, are the design compared. `a.sc`, saved without its linked bodies, records `current/c.sc`,
+/// which this write writes, and links `current/b.sc`, in whose component a mesh brought in from `archive/b.sc` sits (kept in the file,
+/// as `b.sc` could not be reached when `a.sc` was saved). Saving `a.sc` without linked bodies again would empty that mesh: `a.sc` is
+/// left out, and with it `c.sc`, and `a.sc` is byte for byte as it was; in JSON and in a container. Without the pasted mesh, `a.sc`
+/// is written.
+#[test]
+fn the_bytes_written_read_back_are_the_design_compared() {
+    for (format, pasted) in [("json", true), ("container", true), ("json", false), ("container", false)] {
+        let dir = folder(&format!("lean-bytes-{format}-{pasted}"));
+        let p = |n: &str| dir.join(n);
+        std::fs::create_dir_all(p("current")).unwrap();
+        let (c, b, a) = (p("current/c.sc"), p("current/b.sc"), p("a.sc"));
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": "10 mm * (1 + Enable)", "body_name": "Cube"}));
+        run(&mut part, "file.save", json!({"path": c}));
+        save_part(&b, "h", "5 mm", &[]);
+        let mut owner = Session::default();
+        run(&mut owner, "component.insert_design", json!({"path": c, "name": "C"}));
+        run(&mut owner, "component.insert_design", json!({"path": b, "name": "B"}));
+        if pasted {
+            let comp = owner.doc.links.iter().find(|(_, l)| l.path.ends_with("b.sc")).map(|(c, _)| *c).unwrap();
+            pasted_mesh(&mut owner, comp, &p("archive/b.sc"), 5.0);
+        }
+        // `b.sc` can't be reached while `a.sc` is saved without its linked bodies: its bodies and the mesh stay in the file.
+        let away = p("b.away");
+        std::fs::rename(&b, &away).unwrap();
+        run(&mut owner, "file.save", json!({"path": a, "linked_bodies": false, "format": format}));
+        std::fs::rename(&away, &b).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+        run(&mut s, "component.insert_design", json!({"path": c, "name": "C", "parameter_expressions": {"Enable": "value"}}));
+        run(&mut s, "component.insert_design", json!({"path": a, "name": "A"}));
+        run(&mut s, "file.save", json!({"path": p("master.sc")}));
+        let before = std::fs::read(&a).unwrap();
+        let done = write(&mut s, json!({}));
+        let r = row(&done, "a.sc");
+        match pasted {
+            true => {
+                assert_eq!(r["reason"], "does_not_rebuild", "{format}: {done}");
+                let said = "its save without linked bodies would leave out a mesh (Pasted)";
+                assert_eq!(r["detail"].as_str(), Some(said), "{format}: {r}");
+                assert_eq!(row(&done, "c.sc")["reason"], "owner_not_written", "{format}: {done}");
+                assert_eq!(std::fs::read(&a).unwrap(), before, "{format}: a.sc is as it was");
+            }
+            false => assert_eq!(states(&done), ["saved", "saved"], "{format}: {done}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A link's feature counts only when the document says it is that link's Import (an Import in the link's own component), and of it only
+/// its geometry may differ. `a.sc`, saved without its linked bodies, records `current/c.sc`, which this write writes, and links
+/// `current/b.sc` by a stale feature id, naming a mesh in `a.sc` or an Import of another component (kept in the file, as `b.sc` could
+/// not be reached when `a.sc` was saved): saving `a.sc` would empty it, so `a.sc` and `c.sc` are left out and both files are byte for
+/// byte as they were, in JSON and in a container; and so when the stale id of a third link names the Import of `b.sc`, kept in the file as
+/// `b.sc` can't be reached. Two links naming one Import of a written file: it is nobody's, so the file is left out. And a design whose
+/// Import of a written file has another source name than the file's bodies give: taking them in would change that field too, so the
+/// file is left out.
+#[test]
+fn a_links_import_is_what_the_document_says_and_only_its_geometry_may_differ() {
+    let cases = [("mesh", "json"), ("mesh", "container"), ("import", "json"), ("import", "container"), ("kept", "json"), ("kept", "container")];
+    for (stale, format) in cases {
+        let dir = folder(&format!("stale-{stale}-{format}"));
+        let p = |n: &str| dir.join(n);
+        std::fs::create_dir_all(p("current")).unwrap();
+        let (c, b, a) = (p("current/c.sc"), p("current/b.sc"), p("a.sc"));
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": "10 mm * (1 + Enable)", "body_name": "Cube"}));
+        run(&mut part, "file.save", json!({"path": c}));
+        save_part(&b, "h", "5 mm", &[]);
+        save_part(&p("current/d.sc"), "h", "5 mm", &[]);
+        let mut owner = Session::default();
+        run(&mut owner, "component.insert_design", json!({"path": c, "name": "C"}));
+        run(&mut owner, "component.insert_design", json!({"path": b, "name": "B"}));
+        run(&mut owner, "component.insert_design", json!({"path": p("current/d.sc"), "name": "D"}));
+        let link_of = |owner: &Session, file: &str| owner.doc.links.iter().find(|(_, l)| l.path.ends_with(file)).map(|(c, _)| *c).unwrap();
+        let comp = link_of(&owner, "b.sc");
+        // The link whose id goes stale: `b.sc`'s, or for `kept`, `d.sc`'s, naming `b.sc`'s Import, which keeps its bodies (its file away).
+        let stale_link = if stale == "kept" { link_of(&owner, "d.sc") } else { comp };
+        let named = match stale {
+            "mesh" => {
+                user_mesh(&mut owner, comp);
+                owner.doc.features.last().unwrap().id
+            }
+            "kept" => owner.doc.links[&comp].feature,
+            _ => {
+                // A copy of `b.sc`'s bodies in the design itself, not linked.
+                let kind = owner.doc.feature(owner.doc.links[&comp].feature).unwrap().kind.clone();
+                owner.doc_mut().add_feature(kind, Some("Kept")).unwrap()
+            }
+        };
+        // `b.sc` and `d.sc` can't be reached while `a.sc` is saved without its linked bodies: their bodies stay in the file.
+        let (away, d_away) = (p("b.away"), p("d.away"));
+        std::fs::rename(&b, &away).unwrap();
+        std::fs::rename(p("current/d.sc"), &d_away).unwrap();
+        run(&mut owner, "file.save", json!({"path": a, "linked_bodies": false, "format": format}));
+        std::fs::rename(&d_away, p("current/d.sc")).unwrap();
+        if stale != "kept" {
+            std::fs::rename(&away, &b).unwrap();
+        }
+        // The link's feature id goes stale in the file, naming that feature.
+        edit_saved(&a, |doc| doc["links"][stale_link.to_string()]["feature"] = json!(named));
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+        run(&mut s, "component.insert_design", json!({"path": c, "name": "C", "parameter_expressions": {"Enable": "value"}}));
+        run(&mut s, "component.insert_design", json!({"path": a, "name": "A"}));
+        run(&mut s, "file.save", json!({"path": p("master.sc")}));
+        let before = disk(&[a.clone(), c.clone()]);
+        let done = write(&mut s, json!({}));
+        let case = format!("{stale} {format}: {done}");
+        assert_eq!(row(&done, "a.sc")["reason"], "does_not_rebuild", "{case}");
+        assert_eq!(row(&done, "c.sc")["reason"], "owner_not_written", "{case}");
+        assert_eq!(disk(&[a.clone(), c.clone()]), before, "{case}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // Two links naming one Import: it is nobody's, and the taking changes it.
+    let dir = folder("named-twice");
+    let p = |n: &str| dir.join(n);
+    let (c, d) = (p("c.sc"), p("d.sc"));
+    let mut part = Session::default();
+    run(&mut part, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": "10 mm * (1 + Enable)", "body_name": "Cube"}));
+    run(&mut part, "file.save", json!({"path": c}));
+    save_part(&d, "h", "5 mm", &[]);
+    let mut owner = Session::default();
+    run(&mut owner, "component.insert_design", json!({"path": c, "name": "C"}));
+    run(&mut owner, "component.insert_design", json!({"path": d, "name": "D"}));
+    let feature = owner.doc.links.values().find(|l| l.path.ends_with("c.sc")).unwrap().feature;
+    owner.doc_mut().links.values_mut().filter(|l| l.path.ends_with("d.sc")).for_each(|l| l.feature = feature);
+    run(&mut owner, "file.save", json!({"path": p("a.sc")}));
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+    run(&mut s, "component.insert_design", json!({"path": c, "name": "C", "parameter_expressions": {"Enable": "value"}}));
+    run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A"}));
+    run(&mut s, "file.save", json!({"path": p("master.sc")}));
+    let before = disk(&[p("a.sc"), c.clone()]);
+    let done = write(&mut s, json!({}));
+    assert_eq!(row(&done, "c.sc")["reason"], "kept_bodies", "{done}");
+    assert_eq!(disk(&[p("a.sc"), c.clone()]), before, "{done}");
+    let _ = std::fs::remove_dir_all(dir);
+    // Another field of the link's Import than its geometry, changed by the taking.
+    let dir = folder("import-field");
+    let p = |n: &str| dir.join(n);
+    let c = p("c.sc");
+    let mut part = Session::default();
+    run(&mut part, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+    run(&mut part, "solid.box", json!({"length": 10, "width": 10, "height": "10 mm * (1 + Enable)", "body_name": "Cube"}));
+    run(&mut part, "file.save", json!({"path": c}));
+    let mut owner = Session::default();
+    run(&mut owner, "component.insert_design", json!({"path": c, "name": "C"}));
+    let id = owner.doc.links.values().next().unwrap().feature;
+    if let Some(solidcraft_doc::FeatureKind::Import { file, .. }) = owner.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        *file = "renamed.sc".into();
+    }
+    run(&mut owner, "file.save", json!({"path": p("a.sc")}));
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+    run(&mut s, "component.insert_design", json!({"path": c, "name": "C", "parameter_expressions": {"Enable": "value"}}));
+    run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A"}));
+    run(&mut s, "file.save", json!({"path": p("master.sc")}));
+    let before = disk(&[p("a.sc"), c.clone()]);
+    let done = write(&mut s, json!({}));
+    assert_eq!(row(&done, "c.sc")["reason"], "kept_bodies", "{done}");
+    assert_eq!(disk(&[p("a.sc"), c]), before, "{done}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The design file at `path` with its document edited by `edit`, in its own format: a container keeps its other parts as they are.
+fn edit_saved(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let bytes = std::fs::read(path).unwrap();
+    if !solidcraft_io::is_design_container(&bytes) {
+        let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
+        edit(&mut doc);
+        std::fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        return;
+    }
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut edit = Some(edit);
+    for i in 0..zip.len() {
+        let mut part = zip.by_index(i).unwrap();
+        let name = part.name().unwrap().into_owned();
+        let mut data = Vec::new();
+        std::io::Read::read_to_end(&mut part, &mut data).unwrap();
+        if name == "document.json" {
+            let mut doc: Value = serde_json::from_slice(&data).unwrap();
+            (edit.take().unwrap())(&mut doc);
+            data = serde_json::to_vec(&doc).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut out, &data).unwrap();
+    }
+    assert!(edit.is_none(), "the container holds its document");
+    std::fs::write(path, out.finish().unwrap().into_inner()).unwrap();
+}
+
+/// In `s`, the mesh feature of its link to `c.sc` (the link's own) suppressed by a rule on `Show` (1), with a configuration column.
+fn ruled_mesh(s: &mut Session) {
+    let own = |f: &&solidcraft_doc::Feature| matches!(&f.kind, solidcraft_doc::FeatureKind::MeshImport { file, .. } if file.ends_with("c.sc"));
+    let (id, name) = s.doc.features.iter().find(own).map(|f| (f.id, f.name.clone())).unwrap();
+    run(s, "parameters.add", json!({"name": "Show", "expression": "1", "unit": ""}));
+    run(s, "config.configure", json!({"params": ["Show"], "features": [name]}));
+    let rule = json!({"id": "hide", "name": "hide", "enabled": true,
+        "condition": {"type": "parameter", "parameter": "Show", "operator": "eq", "expression": "0"},
+        "effect": {"type": "drive_suppression", "feature": id, "value": true}});
+    run(s, "config.rule", json!({"rule": rule}));
+}
+
+/// A mesh of the user's in the component `comp` of `s`, beside the link's own bodies.
+fn user_mesh(s: &mut Session, comp: u64) {
+    let mesh = solidcraft_doc::MeshData {
+        name: "Scan".into(),
+        positions: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into(),
+        triangles: vec![0, 1, 2].into(),
+        corner_normals: Vec::new().into(),
+        fan_diagonals: Vec::new().into(),
+        color: None,
+    };
+    let id = s.doc_mut().add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Scan")).unwrap();
+    s.doc_mut().feature_mut(id).unwrap().component = comp;
+}
+
+/// Taking a written file in changes nothing in a design that records it but that link's bodies and its record; where it would, the
+/// file is left out, naming that design and what would change, and every file and the open design are as they were. For each member
+/// of what the drive's way of taking bodies changes besides them (the bodies' number, with what follows their names; the faces'
+/// names; the link's own mesh feature, which a rule and a configuration column refer to,
+/// removed with the file's last mesh), in a file that records the file and in the open design. Each is found by comparing the design
+/// with what it was. A mesh of the user's in the component isn't one: the file is written, and the mesh kept.
+#[test]
+fn a_design_that_would_change_more_than_its_links_bodies_leaves_its_file_out() {
+    let members =
+        [("bodies", "the names of the bodies of"), ("faces", "the names of the faces of"), ("mesh", "Scan"), ("own mesh", "which would be removed")];
+    for (member, said) in members {
+        for holder in ["a file", "this design"] {
+            let dir = folder(&format!("beyond-{member}-{}", holder.replace(' ', "-")));
+            let p = |n: &str| dir.join(n);
+            switching(&p("c.sc"), member);
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "value", "expression": "0", "unit": ""}));
+            if holder == "a file" {
+                // `a.sc` holds the part as it is, with no value of its own; the master writes the value into the part.
+                let mut a = Session::default();
+                run(&mut a, "component.insert_design", json!({"path": p("c.sc"), "name": "C"}));
+                match member {
+                    "mesh" => {
+                        let comp = *a.doc.links.keys().next().unwrap();
+                        user_mesh(&mut a, comp);
+                    }
+                    "own mesh" => ruled_mesh(&mut a),
+                    _ => {}
+                }
+                run(&mut a, "file.save", json!({"path": p("a.sc")}));
+                run(&mut s, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"Enable": "value"}}));
+                run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A"}));
+            } else {
+                // `a.sc` writes the value into the part; this design holds the part as it is.
+                let mut a = Session::default();
+                run(&mut a, "parameters.add", json!({"name": "Enable", "expression": "1", "unit": ""}));
+                run(&mut a, "component.insert_design", json!({"path": p("c.sc"), "name": "C", "parameter_expressions": {"Enable": "Enable"}}));
+                run(&mut a, "file.save", json!({"path": p("a.sc")}));
+                run(&mut s, "component.insert_design", json!({"path": p("a.sc"), "name": "A", "parameter_expressions": {"Enable": "value"}}));
+                run(&mut s, "component.insert_design", json!({"path": p("c.sc"), "name": "Held"}));
+                match member {
+                    "mesh" => {
+                        let comp = s.doc.links.iter().find(|(_, l)| l.parameters.is_empty() && l.path.ends_with("c.sc")).map(|(c, _)| *c).unwrap();
+                        user_mesh(&mut s, comp);
+                    }
+                    "own mesh" => ruled_mesh(&mut s),
+                    _ => {}
+                }
+            }
+            run(&mut s, "file.save", json!({"path": p("master.sc")}));
+            let before = disk(&[p("c.sc"), p("a.sc")]);
+            let records: Vec<_> = s.doc.links.values().map(|l| l.file_sha256.clone()).collect();
+            let tables = |s: &Session| {
+                (s.doc.configs.rules.len(), s.doc.configs.columns.len(), s.doc.configs.rows.iter().map(|r| r.cells.len()).sum::<usize>())
+            };
+            let configured = tables(&s);
+            let done = write(&mut s, json!({}));
+            if member == "mesh" {
+                // A mesh of the user's in the component is not the link's: taking the part's new bodies keeps it, so the
+                // file is written and the mesh is as it was.
+                assert_eq!(row(&done, "c.sc")["state"], "saved", "{holder}: {done}");
+                let scans = |s: &Session| {
+                    let scan = |f: &&solidcraft_doc::Feature| matches!(&f.kind, solidcraft_doc::FeatureKind::MeshImport { file, meshes } if file == "scan.stl" && meshes.len() == 1);
+                    s.doc.features.iter().filter(scan).count()
+                };
+                let kept = if holder == "a file" { scans(&opened(&p("a.sc"))) } else { scans(&s) };
+                assert_eq!(kept, 1, "{holder}: the user's mesh is kept: {done}");
+                let _ = std::fs::remove_dir_all(dir);
+                continue;
+            }
+            let r = row(&done, "c.sc");
+            let who = if holder == "a file" { "`a.sc`" } else { "this design" };
+            assert_eq!(r["reason"], "kept_bodies", "{member} {holder}: {done}");
+            let detail = r["detail"].as_str().unwrap_or_default();
+            assert!(detail.starts_with(&format!("{who} can't hold it as it is saved")) && detail.contains(said), "{member} {holder}: {detail}");
+            let after = disk(&[p("c.sc"), p("a.sc")]);
+            assert_eq!(after[0], before[0], "{member} {holder}: the part is as it was");
+            if holder == "a file" {
+                assert_eq!(after[1], before[1], "{member}: the file holding it is as it was");
+            }
+            let now: Vec<_> = s.doc.links.values().map(|l| l.file_sha256.clone()).collect();
+            let c = s.doc.links.values().position(|l| l.path.ends_with("c.sc")).unwrap();
+            assert_eq!(now[c], records[c], "{member} {holder}: this design's record of the part is as it was");
+            assert_eq!(tables(&s), configured, "{member} {holder}: this design's rules and configuration are as they were");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// A file is one node by its real path, whoever refuses a name of it: `a.sc` may not read `p.sc` (as a server allowed from one design
+/// and not another), while `c.sc`, below `b.sc`, may. In either order of reaching it, `p.sc` has one row, left out for the refusal,
+/// and the preview ends.
+#[test]
+fn one_file_is_one_node_whatever_refuses_a_name_of_it() {
+    for a_first in [true, false] {
+        let dir = folder(&format!("one-node-{a_first}"));
+        let p = |n: &str| dir.join(n);
+        save_part(&p("p.sc"), "h", "5 mm", &[]);
+        linking(&p("a.sc"), "5 mm", &p("p.sc"), true);
+        linking(&p("c.sc"), "5 mm", &p("p.sc"), true);
+        linking(&p("b.sc"), "5 mm", &p("c.sc"), true);
+        let order = if a_first { [("b.sc", "B"), ("a.sc", "A")] } else { [("a.sc", "A"), ("b.sc", "B")] };
+        let s = master(&dir, &order.map(|(f, n)| (p(f), n)).each_ref().map(|(f, n)| (f.as_path(), *n)), "11 mm");
+        // On a thread of its own, which has to answer within a minute, with the refusal there.
+        let mut copy = s.scratch();
+        copy.path.clone_from(&s.path);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = Caller::current();
+        std::thread::spawn(move || {
+            super::REFUSE.with(|r| *r.borrow_mut() = Some(("a.sc".into(), "p.sc".into())));
+            tx.send(copy.preview_link_values(&caller, &json!({})).map(|(reply, _)| reply).map_err(|e| e.to_string()))
+        });
+        let reply = rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the preview ended").unwrap();
+        let rows: Vec<&str> = reply["files"].as_array().unwrap().iter().filter_map(|r| r["path"].as_str()).filter(|f| f.ends_with("p.sc")).collect();
+        assert_eq!(rows.len(), 1, "{a_first}: {reply}");
+        let r = row(&reply, "p.sc");
+        assert_eq!((&r["reason"], &r["detail"]), (&json!("unreadable"), &json!("a test's refusal")), "{a_first}: {reply}");
+        assert_eq!(r["placements"].as_array().unwrap().len(), 2, "{a_first}: {r}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Every file a prepare reads at any level, and a STEP file a file below links, makes an offered plan stale when it changes, and a write
+/// of the preview then writes nothing. A backup a design two levels down links leaves the file out. A chain of links at the drive's
+/// limit is written; one level deeper, the file at its end is left out with the limit's words.
+#[test]
+fn files_below_make_a_plan_stale_name_backups_and_end_at_the_limit() {
+    let dir = folder("below-members");
+    let p = |n: &str| dir.join(n);
+    save_part(&p("leaf.sc"), "h", "5 mm", &[]);
+    save_part(&p("aside.sc"), "h", "5 mm", &[]);
+    // `low.sc` keeps a STEP link to `aside.step`, saved without its bodies.
+    let mut block = Session::default();
+    run(&mut block, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    run(&mut block, "file.export", json!({"path": p("aside.step")}));
+    owning(&p("low.sc"), "6 mm", &[(&p("leaf.sc"), "Leaf", Some("h"))], true);
+    let mut low = opened(&p("low.sc"));
+    run(&mut low, "file.insert_step", json!({"path": p("aside.step")}));
+    run(&mut low, "file.save", json!({"linked_bodies": false}));
+    owning(&p("mid.sc"), "7 mm", &[(&p("low.sc"), "Low", Some("h"))], true);
+    let mut s = master(&dir, &[(&p("mid.sc"), "Mid")], "11 mm");
+    for (what, changed) in [("the leaf", p("leaf.sc")), ("a STEP file below", p("aside.step"))] {
+        let seen = shown(&mut s, true);
+        assert_eq!(states(&seen), ["ready"; 3], "{seen}");
+        let kept = std::fs::read(&changed).unwrap();
+        std::fs::write(&changed, [kept.as_slice(), b"\n"].concat()).unwrap();
+        let stale = write_shown(&mut s, json!({}), &seen);
+        assert_eq!(stale["committed"], false, "{what}: {stale}");
+        std::fs::write(&changed, kept).unwrap();
+    }
+    // The leaf's backup is a file a design two levels down links: the leaf is left out, naming it.
+    let mut lower = opened(&p("low.sc"));
+    run(&mut lower, "component.insert_design", json!({"path": p("aside.sc"), "name": "Bak"}));
+    lower.doc_mut().links.values_mut().filter(|l| l.path.ends_with("aside.sc")).for_each(|l| l.path = "leaf.sc.bak".into());
+    run(&mut lower, "file.save", json!({}));
+    std::fs::copy(p("aside.sc"), p("leaf.sc.bak")).unwrap();
+    let mut middle = opened(&p("mid.sc"));
+    record_now(&mut middle, &p("low.sc"));
+    run(&mut middle, "file.save", json!({}));
+    record_now(&mut s, &p("mid.sc"));
+    let r = row(&preview(&mut s, json!({})), "leaf.sc").clone();
+    assert_eq!((&r["reason"], r["detail"].as_str()), (&json!("open_in_tab"), Some("its backup `leaf.sc.bak` is a file `low.sc` links")), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+    // A chain: the master links the end directly, passing it a value, and through a chain of links that pass nothing.
+    for (deep, written) in [(super::MAX_DEPTH - 1, true), (super::MAX_DEPTH, false)] {
+        let dir = folder(&format!("chain-{deep}"));
+        let end = dir.join("end.sc");
+        save_part(&end, "h", "5 mm", &[]);
+        let mut below = end.clone();
+        for k in (1..=deep).rev() {
+            let file = dir.join(format!("c{k}.sc"));
+            owning(&file, "5 mm", &[(&below, "Next", None)], true);
+            below = file;
+        }
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "value", "expression": "11 mm"}));
+        run(&mut s, "component.insert_design", json!({"path": end, "name": "End", "parameter_expressions": {"h": "value"}}));
+        run(&mut s, "component.insert_design", json!({"path": below, "name": "Chain"}));
+        run(&mut s, "file.save", json!({"path": dir.join("master.sc")}));
+        let reply = preview(&mut s, json!({}));
+        let r = row(&reply, "end.sc");
+        match written {
+            true => assert_eq!(r["state"], "ready", "{deep}: {r}"),
+            false => {
+                assert_eq!(r["reason"], "kept_bodies", "{r}");
+                assert!(r["detail"].as_str().is_some_and(|d| d.contains(&format!("more than {} deep", super::MAX_DEPTH))), "{r}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// A file whose own link, or its own drawing, names its backup is left out, as one whose backup this design links is: its save would
@@ -1766,22 +2992,40 @@ fn a_file_whose_backup_another_files_link_names_is_left_out() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A loop of links, made by a copy since Save and Insert Design refuse to make one, ends: a file linking itself, the master, a sibling
-/// linking it back, three files. Each is left out by the first guard its files meet: the loop itself for a file linking itself; for the
-/// others the copy leaves the record of the link that closes the loop stale, which is asked first. A loop whose closing link is not
-/// driven is not followed: the file is written. One read back from a file saved without its linked bodies ends as well.
+/// A loop of links, made by a copy since Save and Insert Design refuse to make one, ends at any level: a file linking itself, a sibling
+/// linking it back, three files, each linked by the master or a level further down (whose file, passing values into the loop, its own
+/// drive leaves out); the master in the loop by its file; a loop whose closing link passes nothing; a file linking itself saved without
+/// its linked bodies. Each file in the loop is left out with it.
 #[test]
-fn a_loop_of_links_ends() {
+fn a_loop_of_links_ends_at_any_level() {
     let dir = folder("loops");
     let p = |n: &str| dir.join(n);
-    // The master links `top` while it is a plain part; `closing` is then copied over `over`, and the master's record follows the copy.
-    let case = |top: &str, closing: &str, over: &str| {
-        let mut s = master(&dir, &[(&p(top), "Top")], "11 mm");
+    // The master links `top`, or `x.sc`, which links it a level further down, while it is a plain part; `closing` is then copied over
+    // `over`, and the records follow the copy.
+    let case = |top: &str, closing: &str, over: &str, deeper: bool| {
+        let first = match deeper {
+            true => {
+                linking(&p("x.sc"), "6 mm", &p(top), true);
+                p("x.sc")
+            }
+            false => p(top),
+        };
+        let mut s = master(&dir, &[(&first, "Top")], "11 mm");
         std::fs::copy(p(closing), p(over)).unwrap();
-        record_now(&mut s, &p(top));
-        ends(&s)["files"][0].clone()
+        if deeper {
+            let mut x = opened(&first);
+            record_now(&mut x, &p(top));
+            run(&mut x, "file.save", json!({}));
+        }
+        record_now(&mut s, &first);
+        ends(&s)
     };
-    let stale = "keeps its bodies: changed since this design last read it";
+    let looped = |reply: &Value, file: &str, chain: &[&str]| {
+        let r = row(reply, file);
+        let chain = chain.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(" → ");
+        assert_eq!(r["reason"], "kept_bodies", "{file}: {reply}");
+        assert!(r["detail"].as_str().is_some_and(|d| d.contains("links back to one that links it") && d.contains(&chain)), "{chain}: {r}");
+    };
     save_part(&p("a.sc"), "h", "5 mm", &[]);
     linking(&p("a-closing.sc"), "6 mm", &p("a.sc"), true);
     save_part(&p("d.sc"), "h", "5 mm", &[]);
@@ -1791,15 +3035,23 @@ fn a_loop_of_links_ends() {
     linking(&p("f.sc"), "6 mm", &p("g.sc"), true);
     linking(&p("e.sc"), "7 mm", &p("f.sc"), true);
     linking(&p("g-closing.sc"), "8 mm", &p("e.sc"), true);
-    for (top, closing, over, said) in [
-        ("a.sc", "a-closing.sc", "a.sc", "component link cycle"),
-        ("c.sc", "d-closing.sc", "d.sc", stale),
-        ("e.sc", "g-closing.sc", "g.sc", "keeps its bodies: its design links back to this one"),
-    ] {
-        let row = case(top, closing, over);
-        let detail = row["detail"].as_str().unwrap_or_default().replace(&format!("{}/", dir.display()), "");
-        assert_eq!(row["reason"], "does_not_rebuild", "{top}: {row}");
-        assert!(said.split(": ").all(|part| detail.contains(part)), "{top}: {detail}");
+    let loops: [(&str, &str, &str, &[&str]); 3] = [
+        ("a.sc", "a-closing.sc", "a.sc", &["a.sc", "a.sc"]),
+        ("c.sc", "d-closing.sc", "d.sc", &["c.sc", "d.sc", "c.sc"]),
+        ("e.sc", "g-closing.sc", "g.sc", &["e.sc", "f.sc", "g.sc", "e.sc"]),
+    ];
+    for deeper in [false, true] {
+        for (top, closing, over, chain) in loops {
+            let reply = case(top, closing, over, deeper);
+            looped(&reply, top, chain);
+            if deeper {
+                // The file above passes values into the loop, which its own drive meets.
+                let x = row(&reply, "x.sc");
+                assert_eq!(x["reason"], "does_not_rebuild", "{x}");
+            }
+            // Put the file copied over back.
+            drop(save_part(&p(over), "h", "5 mm", &[]));
+        }
     }
     // Through the master: it is in the loop as its file.
     save_part(&p("m.sc"), "h", "5 mm", &[]);
@@ -1809,21 +3061,17 @@ fn a_loop_of_links_ends() {
     run(&mut m, "component.insert_design", json!({"path": p("b.sc"), "name": "B", "parameter_expressions": {"h": "value"}}));
     run(&mut m, "file.save", json!({"path": p("m-closing.sc")}));
     std::fs::copy(p("m-closing.sc"), p("m.sc")).unwrap();
-    let row = ends(&opened(&p("m.sc")))["files"][0].clone();
-    assert!(row["reason"] == "does_not_rebuild" && row["detail"].as_str().is_some_and(|d| d.contains("changed since")), "{row}");
-    // A loop whose closing link passes nothing is not followed.
+    looped(&ends(&opened(&p("m.sc"))), "b.sc", &["m.sc", "b.sc", "m.sc"]);
+    // A loop whose closing link passes nothing, and a file linking itself saved without its linked bodies.
     save_part(&p("y.sc"), "h", "5 mm", &[]);
     let mut y = Session::default();
     run(&mut y, "parameters.add", json!({"name": "h", "expression": "6 mm"}));
     run(&mut y, "component.insert_design", json!({"path": p("y.sc"), "name": "Itself"}));
     run(&mut y, "file.save", json!({"path": p("y-closing.sc")}));
-    let row = case("y.sc", "y-closing.sc", "y.sc");
-    assert_eq!(row["state"], "ready", "{row}");
-    // A file linking itself, saved without its linked bodies: reading them back ends.
+    looped(&case("y.sc", "y-closing.sc", "y.sc", false), "y.sc", &["y.sc", "y.sc"]);
     save_part(&p("l.sc"), "h", "5 mm", &[]);
     linking(&p("l-closing.sc"), "6 mm", &p("l.sc"), false);
-    let row = case("l.sc", "l-closing.sc", "l.sc");
-    assert_eq!(row["state"], "left_out", "{row}");
+    looped(&case("l.sc", "l-closing.sc", "l.sc", false), "l.sc", &["l.sc", "l.sc"]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1946,7 +3194,7 @@ fn preparing_twice_gives_the_same_token_cold_and_warm() {
     let mut s = master(&dir, &[(&mid, "Mid")], "11 mm");
     let token = |s: &mut Session| preview(s, json!({}))["preview"].clone();
     let cold = token(&mut s);
-    assert_eq!(states(&preview(&mut s, json!({}))), ["ready"]);
+    assert_eq!(row(&preview(&mut s, json!({})), "mid.sc")["state"], "ready");
     assert_eq!(token(&mut s), cold, "a second time");
     // Another design drives the mid file, and the files below it, at other values; the master's own drive is another session's.
     let mut driver = opened(&dir.join("master.sc"));
@@ -2011,7 +3259,8 @@ fn bodies_left_out_of_a_file_are_read_back_under_the_callers_folders() {
     let _ = std::fs::remove_dir_all(away);
 }
 
-/// A file below outside the caller's folders leaves the file out with the refusal; the file is not read.
+/// A file below outside the caller's folders is left out as unreadable, not read, and leaves the file that passes it a value out with
+/// the refusal.
 /// An importer's link that carries values (only a file edited by hand has one) leaves it out too, and no importer runs.
 #[test]
 fn a_file_below_the_caller_may_not_read_leaves_the_file_out() {
@@ -2024,7 +3273,15 @@ fn a_file_below_the_caller_may_not_read_leaves_the_file_out() {
     let scope = Some(solidcraft_io::vfs::PathScope::new([dir.clone()]));
     let refused = solidcraft_io::vfs::scoped(scope, || preview(&mut s, json!({})));
     assert_eq!(row(&refused, "mid.sc")["reason"], "does_not_rebuild", "{refused}");
-    assert_eq!(states(&preview(&mut s, json!({}))), ["ready"], "a caller that may read it");
+    assert_eq!(row(&refused, "leaf.sc")["reason"], "unreadable", "the file below is not read: {refused}");
+    // Not read: another file there gives the same preview.
+    let kept = std::fs::read(&leaf).unwrap();
+    save_part(&leaf, "h", "5.5 mm", &[]);
+    let scope = Some(solidcraft_io::vfs::PathScope::new([dir.clone()]));
+    let again = solidcraft_io::vfs::scoped(scope, || preview(&mut s, json!({})));
+    assert_eq!(again["preview"], refused["preview"], "{again}");
+    std::fs::write(&leaf, kept).unwrap();
+    assert_eq!(states(&preview(&mut s, json!({}))), ["ready", "ready"], "a caller that may read it: the file below is written too");
     // An importer's link with values.
     let mut part = opened(&mid);
     let importer = solidcraft_doc::LinkImporter { format: "example.importer".into(), plugin: Some("example".into()), ..Default::default() };

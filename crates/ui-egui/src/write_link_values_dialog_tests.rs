@@ -859,33 +859,39 @@ fn linking(path: &Path, own: &str, to: &Path) {
     s.execute("file.save", &json!({"path": path})).unwrap();
 }
 
-/// A file with links of its own is shown ready and written, the file below it untouched; one whose link inside can't follow (its file is
-/// gone) is left out, with that link's reason shown.
+/// Three levels are previewed and written: the master passes `h` to `mid.sc`, which passes it to `low.sc`, which passes it to
+/// `leaf.sc`; each row in the command's order, a placement in a file shown "in" it and a file's records named. `stuck.sc` is asked two
+/// values; `under.sc`, which it links (and the master passes a value to), is left out for it, the reason naming `stuck.sc`.
 #[test]
-fn a_file_with_links_of_its_own_is_written_and_one_whose_link_inside_cannot_follow_says_why() {
+fn three_levels_are_written_and_a_row_left_out_for_its_owner_says_so() {
     let mut h = Harness::new();
-    let [leaf, gone, mid, stuck] = ["leaf.sc", "gone.sc", "mid.sc", "stuck.sc"].map(|f| h.dir.join(f));
+    let [leaf, low, mid, under, stuck] = ["leaf.sc", "low.sc", "mid.sc", "under.sc", "stuck.sc"].map(|f| h.dir.join(f));
     save_part(&leaf);
-    save_part(&gone);
-    linking(&mid, "6 mm", &leaf);
-    linking(&stuck, "6 mm", &gone);
+    save_part(&under);
+    linking(&low, "6 mm", &leaf);
+    linking(&mid, "7 mm", &low);
+    linking(&stuck, "6 mm", &under);
     h.app.run("parameters.add", json!({"name": "value", "expression": "9 mm"})).unwrap();
-    for (path, name) in [(&mid, "Mid"), (&stuck, "Stuck")] {
-        h.app.session.execute("component.insert_design", &json!({"path": path, "name": name, "parameter_expressions": {"h": "value"}})).unwrap();
+    let links = [(&mid, "Mid", "value"), (&stuck, "Stuck", "value"), (&stuck, "Stuck again", "value + 1 mm"), (&under, "Under", "value")];
+    for (path, name, passed) in links {
+        h.app.session.execute("component.insert_design", &json!({"path": path, "name": name, "parameter_expressions": {"h": passed}})).unwrap();
     }
     h.app.run("file.save", json!({"path": h.dir.join("master.sc")})).unwrap();
-    // Insert Design refuses a design whose link inside can't follow: the file below goes afterwards.
-    std::fs::remove_file(&gone).unwrap();
     h.frames(2);
-    let below = std::fs::read(&leaf).unwrap();
     opened(&mut h);
-    assert_eq!(states(&h), ["ready", "left_out"]);
-    let detail = form(&h).files()[1]["detail"].as_str().unwrap().to_owned();
-    assert!(detail.starts_with("Inner keeps its bodies:") && detail.contains("gone.sc"), "{detail}");
-    assert!(!h.widgets(&detail).is_empty(), "the link's reason is shown");
+    let order: Vec<&str> = form(&h).files().iter().filter_map(|r| r["path"].as_str()).collect();
+    assert_eq!(order, [&mid, &low, &leaf, &stuck, &under].map(|p| p.to_str().unwrap()));
+    assert_eq!(states(&h), ["ready", "ready", "ready", "left_out", "left_out"]);
+    let held = format("ui.write_values.held_in", &[("component", "Inner"), ("file", "`mid.sc`")]);
+    let taken = format("ui.write_values.records", &[("files", "`low.sc`")]);
+    let owner = form(&h).files()[4]["detail"].as_str().unwrap().to_owned();
+    assert!(owner.starts_with("`stuck.sc`, which links it, is not written: `stuck.sc`: "), "{owner}");
+    for text in [&held, &taken, &owner] {
+        assert!(!h.widgets(text).is_empty(), "{text} is shown");
+    }
     press(&mut h, WRITE);
     h.frames(2);
-    assert_eq!((states(&h), std::fs::read(&leaf).unwrap()), (vec!["saved".to_owned(), "left_out".to_owned()], below));
+    assert_eq!(states(&h), ["saved", "saved", "saved", "left_out", "left_out"]);
 }
 
 /// The preview's thread has the kernel's stack: a preview that first takes about 3 MiB of it ends, where a thread with 2 MiB would abort.

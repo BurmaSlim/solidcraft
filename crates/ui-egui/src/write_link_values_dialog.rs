@@ -28,10 +28,12 @@ const SAID: &[&str] = &[
     "signed",
     "open_in_tab",
     "configuration",
+    "owner_not_written",
     "conflict",
     "not_chosen",
     "does_not_rebuild",
     "not_as_passed",
+    "child_not_written",
 ];
 
 /// The dialog, while it is open.
@@ -338,15 +340,29 @@ fn why(row: &Value) -> Option<String> {
     (!said.is_empty()).then(|| said.join(": "))
 }
 
-/// One block per file: the command's state and reason, each value old → new, a tick where a file can be chosen.
+/// A file as a row names it: its name.
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |name| name.to_string_lossy().to_string())
+}
+
+/// One block per file, in the command's order (every file that links another before it): the command's state and reason, each
+/// placement a file holds ("in `a.sc`"), each value old → new, the files whose record it takes in, a tick where a file can be chosen.
 fn rows(ui: &mut egui::Ui, form: &mut Form) {
     let finished = form.finished();
     for (i, (row, name)) in form.files().to_vec().iter().zip(names(form.files())).enumerate() {
         let path = row["path"].as_str().unwrap_or_default().to_owned();
-        let in_scope = form.component.is_none_or(|c| row["placements"].as_array().is_some_and(|p| p.iter().any(|p| p["component"] == c)));
+        let placements = row["placements"].as_array().cloned().unwrap_or_default();
+        // A file below the chosen component is chosen with it.
+        let in_scope = form.component.is_none_or(|c| placements.iter().any(|p| p["component"] == c || p["in"].is_string()));
         let choosable = !finished && in_scope && (row["state"] == "ready" || row["reason"] == "not_chosen");
+        let records = row["records"].as_array().cloned().unwrap_or_default();
+        let only_records = row["state"] == "ready" && row["changes"].as_array().is_none_or(Vec::is_empty) && !records.is_empty();
         ui.push_id(i, |ui| {
-            let label = std::format!("{name}: {}", state_text(row["state"].as_str().unwrap_or_default()));
+            let state = match only_records {
+                true => tr!("ui.write_values.records_change"),
+                false => state_text(row["state"].as_str().unwrap_or_default()),
+            };
+            let label = std::format!("{name}: {state}");
             if choosable {
                 let mut on = form.ticked.contains(&path);
                 let tick = ui_kit::checkbox(ui, &label, &mut on);
@@ -359,10 +375,20 @@ fn rows(ui: &mut egui::Ui, form: &mut Form) {
             } else {
                 ui_kit::text(ui, &label, ui_kit::Text::NameCell(false));
             }
+            for p in placements.iter().filter(|p| p["in"].is_string()) {
+                let file = std::format!("`{}`", file_name(p["in"].as_str().unwrap_or_default()));
+                let held = format("ui.write_values.held_in", &[("component", p["name"].as_str().unwrap_or_default()), ("file", &file)]);
+                ui_kit::text(ui, &held, ui_kit::Text::Hint("write_values_held_in"));
+            }
             for change in row["changes"].as_array().into_iter().flatten() {
                 let [name, old, new] = ["name", "old", "new"].map(|key| change[key].as_str());
                 let change = std::format!("{}: {} → {}", name.unwrap_or_default(), old.unwrap_or("–"), new.unwrap_or_default());
                 ui_kit::text(ui, &change, ui_kit::Text::Value("write_values_change", false));
+            }
+            if !records.is_empty() {
+                let files: Vec<String> = records.iter().filter_map(Value::as_str).map(|f| std::format!("`{}`", file_name(f))).collect();
+                let taken = format("ui.write_values.records", &[("files", &files.join(", "))]);
+                ui_kit::text(ui, &taken, ui_kit::Text::Hint("write_values_records"));
             }
             if let Some(why) = why(row) {
                 ui_kit::text(ui, &why, ui_kit::Text::Hint("write_values_detail"));

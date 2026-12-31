@@ -42,7 +42,7 @@ use crate::{EngineError, Result, Session};
 
 /// How deep linked designs may drive the designs they link in turn: each level is a design
 /// evaluated inside the one above it, on this thread's stack.
-const MAX_DEPTH: u32 = 32;
+pub(super) const MAX_DEPTH: u32 = 32;
 
 /// The number user parameters of linked designs, by file, the digest the link recorded and
 /// configuration, for finding the names a by-name link could newly take ([`settable_names`]).
@@ -229,9 +229,13 @@ struct Host {
 
 impl Host {
     fn of(s: &Session) -> Host {
-        let doc_len = expr::unit_info(s.doc.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
-        let user = s.doc.params.iter().filter(|p| !p.model).map(|p| p.name.clone()).collect();
-        Host { values: s.doc.param_values().0, user, doc_len }
+        Host::of_doc(&s.doc)
+    }
+
+    fn of_doc(doc: &solidcraft_doc::Document) -> Host {
+        let doc_len = expr::unit_info(doc.units.trim()).filter(|(k, _)| *k == Kind::Length).map(|(_, s)| s).unwrap_or(1.0);
+        let user = doc.params.iter().filter(|p| !p.model).map(|p| p.name.clone()).collect();
+        Host { values: doc.param_values().0, user, doc_len }
     }
 
     /// `e` worked out as a value of `kind` in a parameter of unit `unit`, as its text.
@@ -556,6 +560,64 @@ fn link_inputs(doc: &solidcraft_doc::Document) -> u64 {
     digest(&(doc.units.as_str(), params, links))
 }
 
+/// Put `linked` in the Import feature of `link`, the link of component `comp` (`name`) to the
+/// design at `file`, and its mesh bodies in the link's mesh feature: whether its bodies changed,
+/// and the read to hold until the design has rebuilt. Write Values' own placement of a file as it is
+/// saved ([`hold_as_written`]): it changes the Import's geometry and nothing else, which a value
+/// edit's `update_links` would (names, materials, joints), and it runs before the file is written.
+fn take_bodies(
+    s: &mut Session,
+    comp: u64,
+    name: &str,
+    file: &Path,
+    link: &DesignLink,
+    linked: Linked,
+) -> Result<(bool, std::sync::Arc<solidcraft_kernel::StepImport>)> {
+    let (_, sf, faces, _, properties, meshes, _) = linked;
+    let read = sf.import.clone();
+    let same = s.doc.feature(link.feature).is_some_and(|f| super::same_import_source(&f.kind, &sf.kind));
+    // The link's Mesh Import first, while the Import still names the file it matches against.
+    let meshes_changed = super::set_link_meshes(s, comp, link, name, &super::mesh_file_name(file), meshes)?;
+    if let Some(f) = s.doc_mut().feature_mut(link.feature) {
+        if !same {
+            if f.body_names.len() != sf.body_names.len() {
+                f.body_names = sf.body_names;
+            }
+            f.kind = sf.kind;
+        }
+        f.link_faces = faces.into();
+        // The cosmetic threads follow the design's values with its bodies, in the same step (a
+        // thread the full length of a shaft made longer is longer too).
+        f.link_threads = super::linked_threads(&properties);
+    }
+    Ok((!same || meshes_changed, read))
+}
+
+/// Each link of `s` in `written` takes the bodies of its design as that design is saved (`linked`, made from the design that is saved
+/// with the values every link passes it) and the record of those bytes (`digest`, `file`), as a drive and a read take them; then `s`
+/// rebuilds and each such link takes its design's properties. `written`: the component, its design's file, and those.
+pub(super) fn hold_as_written(s: &mut Session, written: Vec<(u64, PathBuf, Linked, String, std::sync::Arc<solidcraft_doc::Document>)>) -> Result<()> {
+    let mut held = HeldReads { reads: Vec::new(), properties: Vec::new(), driven: false };
+    for (comp, file, linked, digest, design) in written {
+        let Some(link) = s.doc.links.get(&comp).cloned() else { continue };
+        let cname = component_name(s, comp);
+        let properties = linked.4.clone();
+        let (changed, read) = take_bodies(s, comp, &cname, &file, &link, linked)?;
+        held.reads.push(read);
+        if changed {
+            held.properties.push((comp, properties));
+        }
+        if let Some(link) = s.doc_mut().links.get_mut(&comp) {
+            link.record_read(digest, Some(&design));
+        }
+    }
+    if held.drove() {
+        s.refresh();
+        held.inherit(s)?;
+    }
+    Ok(())
+}
+
 /// The number user parameters of `link`'s design, from the file it last read: kept in [`NAMES`]
 /// while the file and the link's record of it agree. `None` when the file can't be read or has
 /// changed since (the link can't be driven then anyway).
@@ -615,7 +677,16 @@ fn new_match(s: &Session, comp: u64, link: &DesignLink, host: &Host) -> bool {
 /// make (#23394), beside what is known of its `file`: whether its expressions give other values now,
 /// and a by-name match it doesn't pass yet among the parameters it recorded. Reads no file.
 pub fn link_facts(s: &Session, link: &DesignLink, file: solidcraft_doc::link_values::FileSeen) -> solidcraft_doc::link_values::LinkFacts {
-    let host = Host::of(s);
+    link_facts_in(&s.doc, link, file)
+}
+
+/// [`link_facts`] of a link held by the design `doc`: its expressions are worked out in `doc` alone.
+pub(super) fn link_facts_in(
+    doc: &solidcraft_doc::Document,
+    link: &DesignLink,
+    file: solidcraft_doc::link_values::FileSeen,
+) -> solidcraft_doc::link_values::LinkFacts {
+    let host = Host::of_doc(doc);
     let new_match = link.parameters_by_name
         && link.parameter_units.iter().any(|(name, unit)| {
             host.user.contains(name)
